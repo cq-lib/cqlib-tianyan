@@ -4,13 +4,16 @@
 
 use crate::auth::Credentials;
 use crate::client::TianyanClient;
-use crate::config::{DEVICE_LIST_PATH, DOWNLOAD_CONFIG_PATH, QUERY_RESULT_PATH, SUBMIT_PATH};
+use crate::config::{
+    DEVICE_LIST_PATH, DOWNLOAD_CONFIG_PATH, GATE_CATALOG_PATH, QUERY_RESULT_PATH, SUBMIT_PATH,
+};
 use crate::device_config::{
     ReadoutCalibrationData, download_device_config, download_device_config_full,
 };
 use crate::{
     CalibrationMode, DeviceType, TaskHandle, TianyanConfig, TianyanError, TianyanPlatform,
 };
+use cqlib_core::circuit::{Instruction, StandardGate};
 use cqlib_core::device::result::{ExecutionResult, Outcome};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -33,6 +36,10 @@ struct MockApi {
 
 impl MockApi {
     fn new(data: Vec<Value>) -> Self {
+        Self::with_responses(data.into_iter().map(sdk_response).collect())
+    }
+
+    fn with_responses(responses: Vec<Value>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let config = TianyanConfig {
@@ -53,7 +60,7 @@ impl MockApi {
             let requests = requests.clone();
             let stop = stop.clone();
             thread::spawn(move || {
-                let mut data: VecDeque<_> = data.into();
+                let mut responses: VecDeque<_> = responses.into();
                 while !stop.load(Ordering::Relaxed) {
                     let (mut stream, _) = match listener.accept() {
                         Ok(connection) => connection,
@@ -92,8 +99,8 @@ impl MockApi {
                         first_line.trim().to_string(),
                         serde_json::from_slice(&body).unwrap_or(Value::Null),
                     ));
-                    let (status, response) = match data.pop_front() {
-                        Some(value) => ("200 OK", json!({"code": 0, "data": value})),
+                    let (status, response) = match responses.pop_front() {
+                        Some(value) => ("200 OK", value),
                         None => (
                             "400 Bad Request",
                             json!({"code": 1, "message": "unexpected request"}),
@@ -135,6 +142,14 @@ impl Drop for MockApi {
         self.stop.store(true, Ordering::Relaxed);
         self.worker.take().unwrap().join().unwrap();
     }
+}
+
+fn sdk_response(data: Value) -> Value {
+    json!({"code": 0, "data": data})
+}
+
+fn gate_response(data: Value) -> Value {
+    json!({"code": 200, "msg": "操作成功", "data": data})
 }
 
 fn devices() -> Value {
@@ -237,6 +252,168 @@ fn superconducting_config_is_downloaded_and_cached() {
         format!("GET {DEVICE_LIST_PATH} HTTP/1.1"),
         format!("GET {DOWNLOAD_CONFIG_PATH}/tianyan504 HTTP/1.1"),
     ]);
+}
+
+#[test]
+fn native_gates_follow_the_platform_catalog() {
+    for (base_gate, expected) in [
+        (
+            json!([{"qcis": "H", "bitWidth": 1, "type": 0}]),
+            vec![Instruction::Standard(StandardGate::H)],
+        ),
+        (
+            // The live catalog gives RZ and CZ the same width despite different arities.
+            json!([
+                {"qcis": "RZ", "bitWidth": 504, "type": 0},
+                {"qcis": "CZ", "bitWidth": 504, "type": 0},
+                {"qcis": "FSIM", "bitWidth": 105, "type": 0}
+            ]),
+            vec![
+                Instruction::Standard(StandardGate::RZ),
+                Instruction::Standard(StandardGate::CZ),
+                Instruction::Standard(StandardGate::FSIM),
+            ],
+        ),
+    ] {
+        let api = MockApi::with_responses(vec![
+            sdk_response(Value::String(config_data().to_string())),
+            gate_response(json!([{
+                "code": "tianyan504",
+                "baseGate": base_gate,
+                "derivativeGate": [{"qcis": "CX", "bitWidth": 504, "type": 1}]
+            }])),
+        ]);
+        let (device, calibration) = download_device_config_full(&api.client, "tianyan504").unwrap();
+        assert_eq!(device.native_gates(), expected);
+        assert!(calibration.is_some());
+        api.assert_paths(&[
+            format!("GET {DOWNLOAD_CONFIG_PATH}/tianyan504 HTTP/1.1"),
+            format!("GET {GATE_CATALOG_PATH} HTTP/1.1"),
+        ]);
+    }
+}
+
+#[test]
+fn gate_catalog_is_loaded_once_for_concurrent_backend_config_reads() {
+    let api = MockApi::with_responses(vec![
+        sdk_response(json!([
+            {"code": "tianyan504", "status": 0},
+            {"code": "tianyan176", "status": 0}
+        ])),
+        sdk_response(config_data()),
+        sdk_response(config_data()),
+        gate_response(json!([
+            {"code": "tianyan504", "baseGate": [
+                {"qcis": "H", "bitWidth": 1, "type": 0},
+                {"qcis": "M", "bitWidth": 1, "type": 0},
+                {"qcis": "unknown-composite", "bitWidth": 2, "type": 2}
+            ]},
+            {"code": "tianyan176", "baseGate": [
+                {"qcis": "SD", "bitWidth": 1, "type": 0},
+                {"qcis": "SDG", "bitWidth": 1, "type": 0},
+                {"qcis": "TD", "bitWidth": 1, "type": 0}
+            ]}
+        ])),
+    ]);
+    let backends = api.platform().list_backends().unwrap();
+    api.assert_paths(&[format!("GET {DEVICE_LIST_PATH} HTTP/1.1")]);
+
+    // Preload hardware so both concurrent calls start with a cold catalog.
+    let [first, second] = backends.as_slice() else {
+        panic!("expected two backends");
+    };
+    for backend in &backends {
+        assert_eq!(backend.num_qubits().unwrap(), 1);
+    }
+    let start = std::sync::Barrier::new(2);
+    thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            start.wait();
+            first
+                .with_device(|device| device.native_gates().to_vec())
+                .unwrap()
+        });
+        let second = scope.spawn(|| {
+            start.wait();
+            second
+                .with_device(|device| device.native_gates().to_vec())
+                .unwrap()
+        });
+        assert_eq!(
+            first.join().unwrap(),
+            vec![Instruction::Standard(StandardGate::H)]
+        );
+        assert_eq!(
+            second.join().unwrap(),
+            vec![
+                Instruction::Standard(StandardGate::SDG),
+                Instruction::Standard(StandardGate::TDG)
+            ]
+        );
+    });
+    api.assert_paths(&[
+        format!("GET {DEVICE_LIST_PATH} HTTP/1.1"),
+        format!("GET {DOWNLOAD_CONFIG_PATH}/tianyan504 HTTP/1.1"),
+        format!("GET {DOWNLOAD_CONFIG_PATH}/tianyan176 HTTP/1.1"),
+        format!("GET {GATE_CATALOG_PATH} HTTP/1.1"),
+    ]);
+}
+
+#[test]
+fn failed_gate_catalog_download_can_be_retried_without_redownloading_hardware() {
+    let api = MockApi::with_responses(vec![
+        sdk_response(devices()),
+        sdk_response(config_data()),
+        json!({"code": 0, "msg": "wrong success code", "data": []}),
+        gate_response(json!([{"code": "tianyan504", "baseGate": [
+            {"qcis": "CZ", "bitWidth": 2, "type": 0}
+        ]}])),
+    ]);
+    let backend = api.platform().get_backend("tianyan504").unwrap();
+    assert!(matches!(
+        backend.with_device(|_| ()),
+        Err(TianyanError::Api { code: 0, message }) if message == "wrong success code"
+    ));
+    assert_eq!(backend.num_qubits().unwrap(), 1);
+    for backend in [&backend, &backend.clone()] {
+        let gates = backend
+            .with_device(|device| device.native_gates().to_vec())
+            .unwrap();
+        assert_eq!(gates, vec![Instruction::Standard(StandardGate::CZ)]);
+    }
+    api.assert_paths(&[
+        format!("GET {DEVICE_LIST_PATH} HTTP/1.1"),
+        format!("GET {DOWNLOAD_CONFIG_PATH}/tianyan504 HTTP/1.1"),
+        format!("GET {GATE_CATALOG_PATH} HTTP/1.1"),
+        format!("GET {GATE_CATALOG_PATH} HTTP/1.1"),
+    ]);
+}
+
+#[test]
+fn invalid_native_gate_data_identifies_the_device() {
+    let api = MockApi::with_responses(vec![gate_response(json!([
+        {"code": "tianyan-empty", "baseGate": []},
+        {"code": "tianyan-no-gates"},
+        {"code": "tianyan-unknown-gate", "baseGate": [
+            {"qcis": "UNKNOWN", "bitWidth": 1, "type": 0}
+        ]},
+        {"code": "tianyan-malformed-gates", "baseGate": {}},
+        {"code": "tianyan-three-qubit-gate", "baseGate": [
+            {"qcis": "CCX", "bitWidth": 3, "type": 0}
+        ]}
+    ]))]);
+    for (device, cause) in [
+        ("tianyan-missing", "missing from the gate catalog"),
+        ("tianyan-empty", "no standard native gates"),
+        ("tianyan-no-gates", "missing baseGate"),
+        ("tianyan-unknown-gate", "UNKNOWN"),
+        ("tianyan-malformed-gates", "invalid baseGate"),
+        ("tianyan-three-qubit-gate", "unsupported arity 3"),
+    ] {
+        let error = api.client.native_gates_for(device).unwrap_err().to_string();
+        assert!(error.contains(device) && error.contains(cause), "{error}");
+    }
+    api.assert_paths(&[format!("GET {GATE_CATALOG_PATH} HTTP/1.1")]);
 }
 
 #[test]

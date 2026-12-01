@@ -20,10 +20,14 @@
 //! - Deserialising the platform's standard `{code, data, message}` envelope.
 
 use crate::auth::{self, Credentials};
-use crate::config::TianyanConfig;
+use crate::config::{GATE_CATALOG_PATH, TianyanConfig};
+use crate::device_config;
 use crate::error::TianyanError;
+use cqlib_core::circuit::gate::instruction::Instruction;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -45,7 +49,11 @@ pub struct ApiResponse<T> {
 impl<T> ApiResponse<T> {
     /// Unwrap the `data` field, converting a non-zero `code` into a [`TianyanError::Api`].
     pub fn into_data(self) -> Result<T, TianyanError> {
-        if self.code != 0 {
+        self.into_data_with_code(0)
+    }
+
+    fn into_data_with_code(self, success_code: i64) -> Result<T, TianyanError> {
+        if self.code != success_code {
             return Err(TianyanError::Api {
                 code: self.code,
                 message: self
@@ -60,11 +68,20 @@ impl<T> ApiResponse<T> {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ComputerGates {
+    code: String,
+    // Decode this on lookup so bad gate data for one device cannot block the others.
+    base_gate: Option<Value>,
+}
+
 /// Synchronous HTTP client with automatic token management and retry logic.
 pub struct TianyanClient {
     http: reqwest::blocking::Client,
     pub(crate) config: TianyanConfig,
     credentials: Arc<Mutex<Credentials>>,
+    gate_catalog: Mutex<Option<HashMap<String, Option<Value>>>>,
 }
 
 impl TianyanClient {
@@ -81,7 +98,38 @@ impl TianyanClient {
             http,
             config,
             credentials: Arc::new(Mutex::new(credentials)),
+            gate_catalog: Mutex::new(None),
         })
+    }
+
+    /// Fetch the user-scoped catalog once per client and share it across backends.
+    pub(crate) fn native_gates_for(&self, machine: &str) -> Result<Vec<Instruction>, TianyanError> {
+        let mut catalog = self
+            .gate_catalog
+            .lock()
+            .map_err(|_| TianyanError::InvalidInput("gate catalog mutex poisoned".into()))?;
+        // The lock covers the initial download so concurrent callers share the result.
+        if catalog.is_none() {
+            let computers = self
+                .get::<Vec<ComputerGates>>(GATE_CATALOG_PATH)?
+                .into_data_with_code(200)?;
+            *catalog = Some(
+                computers
+                    .into_iter()
+                    .map(|computer| (computer.code, computer.base_gate))
+                    .collect(),
+            );
+        }
+        let gate_data = catalog
+            .as_ref()
+            .expect("gate catalog was just loaded")
+            .get(machine)
+            .ok_or_else(|| {
+                TianyanError::InvalidInput(format!(
+                    "device {machine} is missing from the gate catalog"
+                ))
+            })?;
+        device_config::parse_native_gates(machine, gate_data.as_ref())
     }
 
     /// Return a clone of the current credentials.
