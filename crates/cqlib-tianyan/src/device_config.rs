@@ -19,7 +19,7 @@
 //! that JSON and builds a fully-populated `Device` that can be used for
 //! transpilation, noise modelling, or display.
 
-use crate::client::TianyanClient;
+use crate::client::{ApiResponse, TianyanClient};
 use crate::config::DOWNLOAD_CONFIG_PATH;
 use crate::device::DeviceType;
 use crate::error::TianyanError;
@@ -28,6 +28,56 @@ use cqlib_core::circuit::gate::standard_gate::StandardGate;
 use cqlib_core::device::{Device, EdgeProp, InstructionProp, PhysicalQubit, QubitProp, Topology};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
+
+#[derive(Deserialize)]
+struct RawNativeGate {
+    qcis: String,
+    #[serde(rename = "type")]
+    kind: u32,
+}
+
+pub(crate) fn parse_native_gates(
+    machine: &str,
+    base_gate: Option<&serde_json::Value>,
+) -> Result<Vec<Instruction>, TianyanError> {
+    let invalid_gates = |reason: String| {
+        TianyanError::InvalidInput(format!("invalid native gates for {machine}: {reason}"))
+    };
+    let base_gate = base_gate.ok_or_else(|| invalid_gates("missing baseGate".into()))?;
+    let entries = Vec::<RawNativeGate>::deserialize(base_gate)
+        .map_err(|error| invalid_gates(format!("invalid baseGate: {error}")))?;
+    let mut instructions = Vec::new();
+    for entry in entries.into_iter().filter(|entry| entry.kind == 0) {
+        let qcis = entry.qcis.trim().to_ascii_uppercase();
+        let name = match qcis.as_str() {
+            // QCIS uses I for delay, B for barrier, and M for measurement.
+            "I" | "B" | "BARRIER" | "M" => continue,
+            "SD" => "SDG",
+            "TD" => "TDG",
+            name => name,
+        };
+        let gate = StandardGate::from_name(name)
+            .ok_or_else(|| invalid_gates(format!("unknown QCIS gate {}", entry.qcis)))?;
+        // The catalog's bitWidth can be larger than the arity of the QCIS gate.
+        let arity = gate.num_qubits();
+        if !(1..=2).contains(&arity) {
+            return Err(invalid_gates(format!(
+                "unsupported arity {arity} for QCIS gate {} (expected 1 or 2 qubits)",
+                entry.qcis
+            )));
+        }
+        let instruction = Instruction::Standard(gate);
+        if !instructions.contains(&instruction) {
+            instructions.push(instruction);
+        }
+    }
+    if instructions.is_empty() {
+        return Err(invalid_gates(
+            "baseGate has no standard native gates".into(),
+        ));
+    }
+    Ok(instructions)
+}
 
 /// Top-level JSON returned by the download-config endpoint.
 #[derive(Deserialize)]
@@ -158,7 +208,7 @@ fn parse_calibration_time(s: &str) -> Option<time::OffsetDateTime> {
 /// Download and parse the calibration configuration for a device, returning
 /// a fully-populated [`Device`].
 ///
-/// This calls the `/qccp-quantum/sdk/experiment/download/config/{machine}` endpoint.
+/// Downloads hardware configuration and loads native gates from the client catalog.
 /// Only superconducting devices support configuration downloads.
 pub fn download_device_config(
     client: &TianyanClient,
@@ -168,47 +218,67 @@ pub fn download_device_config(
     Ok(device)
 }
 
-/// Download and parse the calibration configuration, returning both the
-/// [`Device`] and optional [`ReadoutCalibrationData`] in a single network call.
+/// Download the hardware configuration and combine it with the client catalog's
+/// native gates, returning the [`Device`] and optional [`ReadoutCalibrationData`].
 /// Rejects non-superconducting devices before sending a request.
-///
-/// The platform sometimes returns the calibration JSON as a **string** inside
-/// the `data` envelope (double-encoded JSON). This function handles both cases,
-/// mirroring the Python reference implementation:
-/// ```python
-/// cfg = result.get('data')
-/// if isinstance(cfg, str):
-///     cfg = json.loads(cfg)
-/// ```
 pub fn download_device_config_full(
     client: &TianyanClient,
     machine: &str,
 ) -> Result<(Device, Option<ReadoutCalibrationData>), TianyanError> {
+    let config = download_device_config_json(client, machine)?;
+    let gates = client.native_gates_for(machine)?;
+    let device = parse_device_config_with_native_gates(machine, &config, gates)?;
+    let calibration = extract_readout_calibration(&config);
+    Ok((device, calibration))
+}
+
+/// Download the configuration and unwrap the platform's optional JSON string.
+pub(crate) fn download_device_config_json(
+    client: &TianyanClient,
+    machine: &str,
+) -> Result<serde_json::Value, TianyanError> {
     if DeviceType::from_code(machine) != Some(DeviceType::Superconducting) {
         return Err(TianyanError::InvalidInput(format!(
             "device configuration download is only supported for superconducting devices: {machine}"
         )));
     }
     let path = format!("{}/{}", DOWNLOAD_CONFIG_PATH, machine);
-    let resp: crate::client::ApiResponse<serde_json::Value> = client.get(&path)?;
+    let resp: ApiResponse<serde_json::Value> = client.get(&path)?;
     let raw_value = resp.into_data()?;
 
-    // The API sometimes returns the calibration JSON as a string (double-encoded).
-    // Decode it if needed, just like the Python reference code does.
-    let config_value: serde_json::Value = if let Some(s) = raw_value.as_str() {
-        serde_json::from_str(s).map_err(TianyanError::Json)?
-    } else {
-        raw_value
-    };
+    match raw_value {
+        serde_json::Value::String(json) => serde_json::from_str(&json).map_err(TianyanError::Json),
+        value => Ok(value),
+    }
+}
 
-    let device = parse_device_config(machine, &config_value)?;
-    let calibration = extract_readout_calibration(&config_value);
-    Ok((device, calibration))
+/// Parse a device configuration with an explicit device-wide native gate list.
+pub fn parse_device_config_with_native_gates(
+    machine: &str,
+    json: &serde_json::Value,
+    native_gates: Vec<Instruction>,
+) -> Result<Device, TianyanError> {
+    let mut device = parse_device_config(machine, json)?;
+    set_native_gates(&mut device, native_gates)?;
+    Ok(device)
+}
+
+pub(crate) fn set_native_gates(
+    device: &mut Device,
+    native_gates: Vec<Instruction>,
+) -> Result<(), TianyanError> {
+    device.set_native_gates(native_gates).map_err(|error| {
+        TianyanError::InvalidInput(format!(
+            "failed to set native gates for {}: {error}",
+            device.name()
+        ))
+    })
 }
 
 /// Parse a raw JSON value into a [`Device`].
 ///
-/// Exposed for testing and for callers who already have the JSON.
+/// Parses topology and calibration. Use [`parse_device_config_with_native_gates`]
+/// to also supply device-wide native gates.
 ///
 /// # Qubit and coupler filtering
 ///
@@ -300,9 +370,7 @@ pub fn parse_device_config(
         .map_err(|e| TianyanError::InvalidInput(format!("failed to build topology: {}", e)))?;
 
     let mut device = Device::new(machine, all_qubit_set, topology)
-        .map_err(|e| TianyanError::InvalidInput(format!("failed to build device: {}", e)))?
-        .with_native_gates(native_gates_for_machine(machine))
-        .map_err(|e| TianyanError::InvalidInput(format!("failed to set native gates: {}", e)))?;
+        .map_err(|e| TianyanError::InvalidInput(format!("failed to build device: {}", e)))?;
 
     // Record disabled qubits separately so callers can inspect them.
     if !invalid_qubit_set.is_empty() {
@@ -472,32 +540,6 @@ pub fn parse_device_config(
     }
 
     Ok(device)
-}
-
-fn native_gates_for_machine(machine: &str) -> Vec<Instruction> {
-    let mut gates = vec![
-        Instruction::Standard(StandardGate::RZ),
-        Instruction::Standard(StandardGate::X2P),
-        Instruction::Standard(StandardGate::X2M),
-        Instruction::Standard(StandardGate::Y2P),
-        Instruction::Standard(StandardGate::Y2M),
-    ];
-
-    match machine {
-        "tianyan-287" | "tianyan176" | "tianyan176-2" | "tianyan504" => {
-            gates.push(Instruction::Standard(StandardGate::XY2P));
-            gates.push(Instruction::Standard(StandardGate::XY2M));
-        }
-        _ => {}
-    }
-
-    gates.push(Instruction::Standard(StandardGate::CZ));
-
-    if machine == "tianyan504" {
-        gates.push(Instruction::Standard(StandardGate::FSIM));
-    }
-
-    gates
 }
 
 /// Readout calibration data extracted from the device config for use in

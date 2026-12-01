@@ -141,29 +141,19 @@ fn parse_device_config_basic() {
 }
 
 #[test]
-fn native_gates_are_set_from_known_tianyan_machine() {
-    let json = sample_config_json();
-    let device = parse_device_config("tianyan176", &json).unwrap();
-    assert_eq!(
-        standard_native_gates(&device),
-        vec![
-            StandardGate::RZ,
-            StandardGate::X2P,
-            StandardGate::X2M,
-            StandardGate::Y2P,
-            StandardGate::Y2M,
-            StandardGate::XY2P,
-            StandardGate::XY2M,
-            StandardGate::CZ,
-        ]
-    );
-}
-
-#[test]
-fn tianyan504_native_gates_include_fsim() {
+fn native_gates_are_explicit_in_offline_device_configs() {
     let json = sample_config_json();
     let device = parse_device_config("tianyan504", &json).unwrap();
-    assert!(standard_native_gates(&device).contains(&StandardGate::FSIM));
+    assert!(device.native_gates().is_empty());
+
+    let expected = vec![StandardGate::H, StandardGate::FSIM];
+    let native_gates = expected
+        .iter()
+        .copied()
+        .map(Instruction::Standard)
+        .collect();
+    let device = parse_device_config_with_native_gates("tianyan504", &json, native_gates).unwrap();
+    assert_eq!(standard_native_gates(&device), expected);
 }
 
 #[test]

@@ -52,13 +52,13 @@ def versions(tag=None):
     binding = read_toml(BINDING / "Cargo.toml")
     python = str(Version(binding["package"]["version"]))
     require(
-        "abi3-py310" in binding["dependencies"]["pyo3"]["features"],
-        "Require abi3-py310",
+        "abi3-py311" in binding["dependencies"]["pyo3"]["features"],
+        "Require abi3-py311",
     )
     project = read_toml(BINDING / "pyproject.toml")["project"]
     require(
-        project["requires-python"] == ">=3.10",
-        "Require Python >=3.10",
+        project["requires-python"] == ">=3.11",
+        "Require Python >=3.11",
     )
     require(
         "cqlib>=2.0.0b1" in project.get("dependencies", []),
@@ -178,8 +178,8 @@ def verify_wheel(directory=DIST):
         "Wrong wheel version",
     )
     require(
-        all(t.interpreter == "cp310" and t.abi == "abi3" for t in tags),
-        "Wheel must use cp310-abi3",
+        all(t.interpreter == "cp311" and t.abi == "abi3" for t in tags),
+        "Wheel must use cp311-abi3",
     )
     with tempfile.TemporaryDirectory(prefix="cqlib-tianyan-wheel-") as temporary:
         directory = Path(temporary)

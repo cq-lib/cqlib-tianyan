@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "cqlib-tianyan"
 description = "Python client for the Tianyan quantum cloud platform."
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "Apache-2.0"
 readme = "README.md"
 authors = [
@@ -19,11 +19,11 @@ classifiers = [
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Software Development :: Libraries",
     "Typing :: Typed",
 ]

@@ -172,8 +172,9 @@ struct RawDevice {
 /// Cached device calibration data (loaded lazily on first access).
 #[derive(Clone)]
 struct CachedConfig {
-    device: Device,
+    device: Arc<Device>,
     calibration: Option<ReadoutCalibrationData>,
+    native_gates_loaded: bool,
 }
 
 /// A quantum computing backend available on the Tianyan cloud platform.
@@ -251,28 +252,28 @@ impl TianyanBackend {
     /// Ensure the config is loaded, then run a closure on the cached data.
     fn with_config<F, R>(&self, f: F) -> Result<R, TianyanError>
     where
-        F: FnOnce(&CachedConfig) -> R,
+        F: FnOnce(&mut CachedConfig) -> Result<R, TianyanError>,
     {
         let mut guard = self
             .cached_config
             .lock()
             .map_err(|_| TianyanError::InvalidInput("cached_config mutex poisoned".into()))?;
         if guard.is_none() {
-            let (device, calibration) =
-                device_config::download_device_config_full(&self.client, &self.name)?;
+            let config = device_config::download_device_config_json(&self.client, &self.name)?;
             *guard = Some(CachedConfig {
-                device,
-                calibration,
+                device: Arc::new(device_config::parse_device_config(&self.name, &config)?),
+                calibration: device_config::extract_readout_calibration(&config),
+                native_gates_loaded: false,
             });
         }
-        Ok(f(guard.as_ref().expect("guard was just populated")))
+        f(guard.as_mut().expect("guard was just populated"))
     }
 
     /// Access the device configuration with a closure.
     ///
-    /// This method downloads (or returns cached) calibration configuration and
-    /// provides access to the underlying [`cqlib_core::device::Device`] which
-    /// contains topology, qubit properties, gate errors, and readout fidelities.
+    /// Uses cached hardware configuration and native gates when available.
+    /// The [`cqlib_core::device::Device`] contains topology, qubit properties,
+    /// gate errors, readout fidelities, and device-wide native gates.
     ///
     /// Only superconducting backends support configuration access. Other device
     /// types return an error before any download request.
@@ -296,7 +297,15 @@ impl TianyanBackend {
     where
         F: FnOnce(&Device) -> R,
     {
-        self.with_config(|c| f(&c.device))
+        let device = self.with_config(|cached| {
+            if !cached.native_gates_loaded {
+                let native_gates = self.client.native_gates_for(&self.name)?;
+                device_config::set_native_gates(Arc::make_mut(&mut cached.device), native_gates)?;
+                cached.native_gates_loaded = true;
+            }
+            Ok(cached.device.clone())
+        })?;
+        Ok(f(&device))
     }
 
     /// Return the total number of physical qubits in the backend configuration.
@@ -307,7 +316,7 @@ impl TianyanBackend {
     /// you need the currently available topology qubit count.
     /// Only superconducting backends support this operation.
     pub fn num_qubits(&self) -> Result<usize, TianyanError> {
-        self.with_device(|device| device.qubits().count())
+        self.with_config(|cached| Ok(cached.device.qubits().count()))
     }
 
     /// Download (or return cached) readout calibration data suitable for
@@ -316,7 +325,7 @@ impl TianyanBackend {
     /// Returns `None` if the backend's config does not contain the required
     /// readout fidelity arrays. Only superconducting backends support this operation.
     pub fn readout_calibration_data(&self) -> Result<Option<ReadoutCalibrationData>, TianyanError> {
-        self.with_config(|c| c.calibration.clone())
+        self.with_config(|cached| Ok(cached.calibration.clone()))
     }
 
     /// Submit one or more circuits on this backend.

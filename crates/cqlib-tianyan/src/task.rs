@@ -508,8 +508,8 @@ impl TaskHandle {
         if !self.calibration_mode.should_calibrate(&self.device_name)? {
             return self.wait_raw(timeout, poll_interval);
         }
-        let cal = device_config::download_device_config_full(&self.client, &self.device_name)?;
-        match cal.1 {
+        let config = device_config::download_device_config_json(&self.client, &self.device_name)?;
+        match device_config::extract_readout_calibration(&config) {
             Some(ref data) => self.wait_with_calibration(timeout, poll_interval, data),
             None => match self.calibration_mode {
                 CalibrationMode::Enabled => Err(TianyanError::InvalidInput(

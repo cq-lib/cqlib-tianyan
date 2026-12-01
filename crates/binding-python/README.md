@@ -270,7 +270,7 @@ This package is built with:
 
 - **PyO3**: Rust-Python bindings
 - **Maturin**: Build tool for Python-Rust hybrid projects
-- **abi3**: Stable Python ABI (supports Python 3.10+)
+- **abi3**: Stable ABI with a CPython 3.11 baseline
 
 ### Module Structure
 
@@ -296,7 +296,7 @@ crates/binding-python/
 
 ### Known Limitations
 
-1. **ABI3 Mode**: Due to `abi3-py310` feature:
+1. **ABI3 Mode**: Due to `abi3-py311` feature:
    - `TianyanError` cannot inherit from `RuntimeError`
    - `TianyanError` cannot be instantiated directly in Python
    - Exception catching must use `except Exception:` instead of `except TianyanError:`
@@ -305,7 +305,7 @@ crates/binding-python/
 
 ## Dependencies
 
-- Python >= 3.10
+- CPython 3.11+
 - `cqlib>=2.0.0b1` (installed automatically) for `device_config()` and
   `ExecutionResult` conversion. The classic PyPI `cqlib 1.3.x` is not
   compatible; it does not provide `cqlib.device` or `cqlib.circuit`.

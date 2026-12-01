@@ -24,6 +24,9 @@ pub const LOGIN_PATH: &str = "/qccp-auth/oauth2/sdk/opnId";
 /// Device (quantum computer) list endpoint.
 pub const DEVICE_LIST_PATH: &str = "/qccp-quantum/sdk/quantumComputer/list";
 
+/// Quantum computer catalog with native gate information for the current user.
+pub(crate) const GATE_CATALOG_PATH: &str = "/qccp-quantum/experiments/quantum/computer/by/user";
+
 /// Batch circuit submission endpoint (max 50 circuits per call).
 pub const SUBMIT_PATH: &str = "/qccp-quantum/sdk/experiment/submit";
 
