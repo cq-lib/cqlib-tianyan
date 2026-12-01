@@ -45,7 +45,7 @@ always match the Python version:
 - Stable: `vX.Y.Z`
 - Prerelease: `vX.Y.Z-alpha.N`, `vX.Y.Z-beta.N`, or `vX.Y.Z-rc.N` (`N` starts at 1)
 
-CI checks the tag shape, Python `>=3.10`, `abi3-py310`, and that both bindings
+CI checks the tag shape, Python `>=3.11`, `abi3-py311`, and that both bindings
 pin `cqlib-tianyan` to the workspace version.
 
 ## Platforms and Artifacts
@@ -58,8 +58,8 @@ pin `cqlib-tianyan` to the workspace version.
 | macOS 11+ x86_64 | macos-15-intel / deployment target 11.0 |
 | macOS 11+ arm64 | macos-15 / deployment target 11.0 |
 
-Each platform produces one `cp310-abi3` wheel. The same wheel is installed into
-CPython 3.10–3.14 for import checks, `pip check`, and offline pytest. Linux
+Each platform produces one `cp311-abi3` wheel. The same wheel is installed into
+CPython 3.11–3.15 for import checks, `pip check`, and offline pytest. Linux
 wheels are built with `maturin --auditwheel repair` (and `maturin[patchelf]`)
 so OpenSSL (`libssl`, `libcrypto`) is vendored into the wheel; `--auditwheel
 check` rejects those external shared libraries. Each
