@@ -15,7 +15,7 @@ PyPI or crates.io.
 | `tools/c-sdk/` | CMake test configuration and README distributed with each C SDK |
 
 Rust 1.97.1 is pinned only in CI. The crate MSRV is `1.89`, matching the
-registry dependency `cqlib-core 0.1.0-beta.1`. Ruff `0.15.9`
+registry dependency `cqlib-core 0.1.0`. Ruff `0.15.9`
 and clang-format `22.1.2` match this repository's pre-commit configuration.
 
 ## Trigger Behavior
@@ -32,12 +32,8 @@ nothing.
 
 ## Tags and Versions
 
-This repository has not been published before. The first prerelease uses the
-same number for Python and Rust/C:
-
-- Tag: `v0.1.0-beta.1`
-- Python source version: `0.1.0-beta.1` (PEP 440 / wheel: `0.1.0b1`)
-- Rust/C workspace version: `0.1.0-beta.1`
+The first stable release uses workspace version `0.1.0` for Rust and C SDK
+artifacts, Python version `0.1.0`, and Git tag `v0.1.0`.
 
 Later releases may let Python and Rust/C versions diverge, as in cqlib. Tags
 always match the Python version:
@@ -68,13 +64,12 @@ containing `cqlib_tianyan.h`, static and shared libraries, README, LICENSE.txt,
 and `tests/test_api.c`.
 
 The source job generates the Python sdist and the Rust `.crate` package.
-`cqlib-tianyan` depends on `cqlib-core 0.1.0-beta.1` from crates.io.
+`cqlib-tianyan` depends on `cqlib-core 0.1.0` from crates.io.
 `cargo package --locked -p cqlib-tianyan` verifies that the packaged Rust crate
 builds against registry dependencies before the artifact is uploaded.
 
-The Python package hard-depends on the Rust-backed PyPI `cqlib>=2.0.0b1`
-(the classic `cqlib 1.3.x` line lacks `cqlib.device` and `cqlib.circuit`).
-`device_config()` and result conversion call those modules at runtime.
+The Python package requires `cqlib>=2.0.0` from PyPI. `device_config()` and
+result conversion use its `cqlib.device` and `cqlib.circuit` modules at runtime.
 
 ## Downloading and Publishing
 

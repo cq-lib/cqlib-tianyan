@@ -27,7 +27,7 @@
 pip install cqlib-tianyan
 ```
 
-**依赖要求**：CPython 3.11+。安装时会自动拉取 `cqlib>=2.0.0b1`（结果对象与设备配置依赖它；请勿改装 PyPI 上的经典版 `cqlib 1.3.x`，其不含 `cqlib.device` / `cqlib.circuit`）。
+需要 CPython 3.11 或更高版本。安装时会自动安装 `cqlib>=2.0.0`，其中的 `cqlib.device` 和 `cqlib.circuit` 用于结果对象和设备配置。
 
 ### 从源码安装（开发）
 

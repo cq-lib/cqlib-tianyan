@@ -194,7 +194,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "binding-c"
-version = "0.1.0-beta.3"
+version = "0.1.0"
 dependencies = [
  "cbindgen",
  "cqlib-core",
@@ -204,7 +204,7 @@ dependencies = [
 
 [[package]]
 name = "binding-python"
-version = "0.1.0-beta.3"
+version = "0.1.0"
 dependencies = [
  "cqlib-core",
  "cqlib-tianyan",
@@ -520,9 +520,9 @@ dependencies = [
 
 [[package]]
 name = "cqlib-core"
-version = "0.1.0-beta.8"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25e844713074465166002e33fd8dfcb9fd8015ba951d7ad038ef96334dcc0e6a"
+checksum = "3beeb0e48c57c7a80a35c5d608759832c1c44a677289cee2d111711875d4aeab"
 dependencies = [
  "approx",
  "bitvec",
@@ -551,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "cqlib-tianyan"
-version = "0.1.0-beta.3"
+version = "0.1.0"
 dependencies = [
  "cqlib-core",
  "dirs",
@@ -2349,9 +2349,9 @@ checksum = "5be167a7af36ee22fe3115051bc51f6e6c7054c9348e28deb4f49bd6f705a315"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"

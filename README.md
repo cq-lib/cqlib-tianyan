@@ -65,7 +65,7 @@ backend  = platform.get_backend("tianyan-287")
 task     = backend.run(["H Q1\nH Q8\nCZ Q1 Q8\nH Q8\nM Q1\nM Q8"], shots=1000)
 results  = task.wait(timeout=120, poll_interval=5)
 
-print(results[0].counts())
+print(results[0].counts)
 ```
 
 → [完整 Python 教程](docs/python.cn.md)

@@ -306,10 +306,9 @@ crates/binding-python/
 ## Dependencies
 
 - CPython 3.11+
-- `cqlib>=2.0.0b1` (installed automatically) for `device_config()` and
-  `ExecutionResult` conversion. The classic PyPI `cqlib 1.3.x` is not
-  compatible; it does not provide `cqlib.device` or `cqlib.circuit`.
-- `cqlib-core>=0.1.0-beta.1` (Rust workspace dependency from crates.io)
+- `cqlib>=2.0.0` (installed automatically) for `device_config()` and
+  `ExecutionResult` conversion.
+- `cqlib-core 0.1.0` (Rust workspace dependency from crates.io)
 - `cqlib-tianyan` (Rust workspace dependency)
 
 ## License
