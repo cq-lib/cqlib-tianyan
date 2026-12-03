@@ -12,7 +12,7 @@ authors = [
     { name = "Cqlib Development Team", email = "tianyan@chinatelecom.cn" },
 ]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Operating System :: MacOS",
     "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",
@@ -27,7 +27,7 @@ classifiers = [
     "Topic :: Software Development :: Libraries",
     "Typing :: Typed",
 ]
-dependencies = ["cqlib>=2.0.0b1"]
+dependencies = ["cqlib>=2.0.0"]
 dynamic = ["version"]
 
 # No-op extra kept so `pip install cqlib-tianyan[cqlib]` from older docs still works.

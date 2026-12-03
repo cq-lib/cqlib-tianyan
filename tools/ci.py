@@ -61,9 +61,8 @@ def versions(tag=None):
         "Require Python >=3.11",
     )
     require(
-        "cqlib>=2.0.0b1" in project.get("dependencies", []),
-        "Hard-require the Rust-backed cqlib>=2.0.0b1; classic PyPI cqlib 1.3.x "
-        "lacks cqlib.device / cqlib.circuit",
+        "cqlib>=2.0.0" in project.get("dependencies", []),
+        "Require cqlib>=2.0.0 for cqlib.device / cqlib.circuit",
     )
     for member in ("binding-python", "binding-c"):
         manifest = read_toml(ROOT / "crates" / member / "Cargo.toml")
