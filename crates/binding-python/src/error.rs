@@ -16,45 +16,30 @@
 //! Python exception `TianyanError(RuntimeError)` so callers can use a
 //! simple `except TianyanError` clause.
 
-use cqlib_tianyan::TianyanError;
+use cqlib_tianyan::TianyanError as RustTianyanError;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 
-/// Python exception class: `TianyanError(RuntimeError)`.
-///
-/// Raised by all Tianyan platform operations when an error occurs.
-///
-/// # Python Example
-///
-/// ```python
-/// from cqlib_tianyan import TianyanError, TianyanPlatform
-///
-/// try:
-///     platform = TianyanPlatform.login("invalid-key")
-/// except TianyanError as e:
-///     print(f"Login failed: {e}")
-/// ```
-#[pyclass(name = "TianyanError", subclass, module = "cqlib_tianyan")]
-pub struct PyTianyanError;
+pyo3::create_exception!(
+    cqlib_tianyan,
+    TianyanError,
+    PyRuntimeError,
+    "Raised when a Tianyan platform operation fails."
+);
 
-/// Convert a [`TianyanError`] into a Python [`PyErr`] (`TianyanError`).
-///
-/// Registered as the canonical conversion so all `Result<_, TianyanError>`
-/// returns work with the `?` operator inside `#[pymethods]`.
-pub fn tianyan_error_to_pyerr(py: Python<'_>, e: TianyanError) -> PyErr {
-    let err_type = py.get_type::<PyTianyanError>();
-    match err_type.call1((e.to_string(),)) {
-        Ok(obj) => PyErr::from_value(obj),
-        Err(_) => PyRuntimeError::new_err(e.to_string()),
-    }
+pub use TianyanError as PyTianyanError;
+
+/// Convert a Rust [`RustTianyanError`] into the Python `TianyanError` exception.
+pub fn tianyan_error_to_pyerr(_py: Python<'_>, error: RustTianyanError) -> PyErr {
+    PyTianyanError::new_err(error.to_string())
 }
 
-/// Convenience trait so `Result<T, TianyanError>` can be converted with `.map_py_err(py)`.
+/// Convert a platform result to a Python result with `.map_py_err(py)`.
 pub trait IntoPyResult<T> {
     fn map_py_err(self, py: Python<'_>) -> PyResult<T>;
 }
 
-impl<T> IntoPyResult<T> for Result<T, TianyanError> {
+impl<T> IntoPyResult<T> for Result<T, RustTianyanError> {
     fn map_py_err(self, py: Python<'_>) -> PyResult<T> {
         self.map_err(|e| tianyan_error_to_pyerr(py, e))
     }

@@ -32,7 +32,9 @@ from __future__ import annotations
 import copy
 import json
 import os
+import time
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -121,7 +123,7 @@ def available_backend(
                     f"Specified device '{device_name}' is not available (status: {backend.status})"
                 )
             return backend
-        except Exception as e:
+        except TianyanError as e:
             pytest.skip(f"Failed to get specified device '{device_name}': {e}")
 
     # Find first available backend
@@ -147,16 +149,42 @@ def simple_circuit() -> str:
 
 
 class TestTianyanError:
-    """Tests for TianyanError exception type.
+    """Offline tests for the public exception type and error conversion."""
 
-    Note: In abi3 mode, TianyanError cannot inherit RuntimeError or be
-    instantiated directly. It can only be raised by Rust code.
-    """
+    def test_error_can_be_constructed_and_subclassed(self) -> None:
+        class CustomTianyanError(TianyanError):
+            pass
 
-    def test_error_type_exists(self) -> None:
-        """TianyanError type is exported from module."""
-        assert TianyanError is not None
-        assert hasattr(TianyanError, "__name__")
+        assert issubclass(TianyanError, RuntimeError)
+        assert TianyanError.__module__ == "cqlib_tianyan"
+        assert TianyanError("example").args == ("example",)
+        assert str(CustomTianyanError("example")) == "example"
+
+    def test_missing_credentials_raise_tianyan_error(self, tmp_path: Path) -> None:
+        with pytest.raises(TianyanError, match="could not read credentials") as error:
+            TianyanPlatform.from_credentials(
+                credentials_path=str(tmp_path / "missing.json"), auto_refresh=False
+            )
+        assert type(error.value) is TianyanError
+
+    def test_invalid_submission_raises_tianyan_error(self, tmp_path: Path) -> None:
+        credentials = tmp_path / "credentials.json"
+        credentials.write_text(
+            json.dumps(
+                {
+                    "api_key": "test-key",
+                    "access_token": "test-token",
+                    "token_obtained_at": int(time.time()),
+                }
+            ),
+            encoding="utf-8",
+        )
+        platform = TianyanPlatform.from_credentials(
+            credentials_path=str(credentials), auto_refresh=False
+        )
+
+        with pytest.raises(TianyanError, match="circuit list must not be empty"):
+            platform.submit([], shots=100, device_name="tianyan_sw")
 
 
 class TestTianyanConfig:
@@ -346,9 +374,7 @@ class TestTianyanPlatformAuth:
         if domain:
             kwargs["domain"] = domain
 
-        # Note: In abi3 mode, TianyanError cannot be caught by type,
-        # so we catch any exception and verify it's an error
-        with pytest.raises(Exception):
+        with pytest.raises(TianyanError):
             TianyanPlatform.login(**kwargs)
 
     def test_login_without_save_credentials(
@@ -402,8 +428,7 @@ class TestTianyanBackend:
         """Getting non-existent backend raises an error."""
         fake_name = f"nonexistent-backend-{uuid.uuid4()}"
 
-        # Note: In abi3 mode, TianyanError cannot be caught by type
-        with pytest.raises(Exception):
+        with pytest.raises(TianyanError):
             platform.get_backend(fake_name)
 
     def test_backend_properties(self, platform: TianyanPlatform) -> None:
@@ -436,7 +461,9 @@ class TestTianyanBackend:
             assert isinstance(num_qubits, int)
             assert num_qubits > 0
         else:
-            with pytest.raises(Exception, match="only supported for superconducting"):
+            with pytest.raises(
+                TianyanError, match="only supported for superconducting"
+            ):
                 backend.num_qubits()
 
     def test_is_available(self, available_backend: TianyanBackend) -> None:
@@ -456,7 +483,9 @@ class TestTianyanBackend:
     def test_device_config(self, available_backend: TianyanBackend) -> None:
         """Device configuration can be retrieved."""
         if available_backend.device_type != "superconducting":
-            with pytest.raises(Exception, match="only supported for superconducting"):
+            with pytest.raises(
+                TianyanError, match="only supported for superconducting"
+            ):
                 available_backend.device_config()
             return
 
@@ -613,8 +642,7 @@ class TestResultRetrieval:
         task = available_backend.run([simple_circuit], shots=100)
 
         # Very short timeout should fail
-        # Note: In abi3 mode, TianyanError cannot be caught by type
-        with pytest.raises(Exception):
+        with pytest.raises(TianyanError):
             task.wait(timeout=0.001, poll_interval=0.001)
 
 
@@ -623,28 +651,22 @@ class TestEdgeCases:
     """Tests for edge cases and error conditions."""
 
     def test_empty_circuit_list(self, available_backend: TianyanBackend) -> None:
-        """Empty circuit list handling."""
-        # This may either succeed with empty result or raise error
-        try:
-            task = available_backend.run([], shots=100)
-            assert len(task.task_ids) == 0
-        except Exception:
-            # Either behavior is acceptable
-            pass
+        """Reject an empty circuit list."""
+        with pytest.raises(TianyanError, match="circuit list must not be empty"):
+            available_backend.run([], shots=100)
 
     def test_zero_shots(
         self, available_backend: TianyanBackend, simple_circuit: str
     ) -> None:
         """Zero shots handling."""
-        # This may raise error or be handled by platform
-        with pytest.raises(Exception):
+        with pytest.raises(TianyanError):
             available_backend.run([simple_circuit], shots=0)
 
     def test_negative_shots(
         self, available_backend: TianyanBackend, simple_circuit: str
     ) -> None:
         """Negative shots should raise error."""
-        with pytest.raises(Exception):
+        with pytest.raises(OverflowError):
             available_backend.run([simple_circuit], shots=-1)
 
     def test_invalid_circuit_syntax(self, available_backend: TianyanBackend) -> None:
@@ -654,13 +676,11 @@ class TestEdgeCases:
         # May fail at submission or execution time
         try:
             task = available_backend.run([invalid_circuit], shots=100)
-            # If submitted, should fail when waiting
-            # Note: In abi3 mode, TianyanError cannot be caught by type
-            with pytest.raises(Exception):
-                task.wait(timeout=60.0)
-        except Exception:
-            # Immediate rejection is also valid
-            pass
+        except TianyanError:
+            return
+
+        with pytest.raises(TianyanError):
+            task.wait(timeout=60.0)
 
     def test_very_long_circuit(self, available_backend: TianyanBackend) -> None:
         """Very long circuit handling."""
@@ -672,7 +692,7 @@ class TestEdgeCases:
             task = available_backend.run([long_circuit], shots=10)
             results = task.wait(timeout=300.0)
             assert len(results) == 1
-        except Exception:
+        except TianyanError:
             # Rejection due to circuit size is acceptable
             pass
 

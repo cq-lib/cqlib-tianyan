@@ -49,8 +49,6 @@ use task::PyTaskHandle;
 #[pymodule]
 #[pyo3(name = "_cqlib_tianyan")]
 fn binding_python(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-    // Exception type — must be registered before other classes so it can be
-    // referenced in `#[pymethods]` error conversions at import time.
     m.add("TianyanError", py.get_type::<PyTianyanError>())?;
 
     m.add_class::<PyTianyanPlatform>()?;

@@ -37,7 +37,6 @@ from cqlib.device import ExecutionResult, Device
 
 __version__: str
 
-@final
 class TianyanError(RuntimeError):
     """
     Exception raised for Tianyan platform operation failures.

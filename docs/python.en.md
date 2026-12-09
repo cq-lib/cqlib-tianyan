@@ -457,12 +457,14 @@ print("Bernstein–Vazirani noisy counts:", results[0].counts)
 
 ## 10. Error Handling
 
-All fallible operations raise exceptions. **Note**: In abi3 mode, `TianyanError` cannot be caught by type — catch `Exception` instead (noise parameter and rule validation errors raise standard `ValueError`):
+Tianyan platform errors, including authentication, network, and task failures, raise `TianyanError`, a subclass of `RuntimeError`. Invalid noise parameters and rules raise `ValueError`.
 
 ```python
+from cqlib_tianyan import TianyanError, TianyanPlatform
+
 try:
     platform = TianyanPlatform.login("invalid_key")
-except Exception as e:
+except TianyanError as e:
     print(f"Login failed: {e}")
 ```
 

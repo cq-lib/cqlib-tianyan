@@ -456,12 +456,14 @@ print("Bernstein–Vazirani 带噪声仿真结果:", results[0].counts)
 
 ## 10. 错误处理
 
-所有可能失败的操作都会抛出异常。**注意**：在 abi3 模式下，`TianyanError` 不能按类型捕获，请捕获 `Exception`（噪声构造与规则校验错误抛出标准 `ValueError`）：
+认证、网络请求和任务操作的天衍平台错误会抛出 `TianyanError`，它继承自 `RuntimeError`。噪声参数或规则校验失败时会抛出 `ValueError`。
 
 ```python
+from cqlib_tianyan import TianyanError, TianyanPlatform
+
 try:
     platform = TianyanPlatform.login("invalid_key")
-except Exception as e:
+except TianyanError as e:
     print(f"登录失败: {e}")
 ```
 

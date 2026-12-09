@@ -242,17 +242,18 @@ Read `backend.device_type.value`, or compare directly with a string, such as
 
 ## Exception Handling
 
+Tianyan platform errors raise `TianyanError`, a subclass of `RuntimeError`.
+Invalid noise parameters and rules raise `ValueError`.
+
 ```python
-from cqlib_tianyan import TianyanError
+from cqlib_tianyan import TianyanError, TianyanPlatform
 
 try:
     platform = TianyanPlatform.login("invalid_key")
-except Exception as e:
+except TianyanError as e:
     # Handle authentication failure
     print(f"Login failed: {e}")
 ```
-
-**Note:** In abi3 mode, `TianyanError` cannot be caught by type. Catch `Exception` instead.
 
 ## Testing
 
@@ -334,14 +335,9 @@ crates/binding-python/
     └── test_cqlib_tianyan.py  # Test suite
 ```
 
-### Known Limitations
+### GIL Release
 
-1. **ABI3 Mode**: Due to `abi3-py311` feature:
-   - `TianyanError` cannot inherit from `RuntimeError`
-   - `TianyanError` cannot be instantiated directly in Python
-   - Exception catching must use `except Exception:` instead of `except TianyanError:`
-
-2. **GIL Release**: Long-running operations (`wait()`, `wait_raw()`) release the GIL to allow other Python threads to run.
+`wait()` and `wait_raw()` release the GIL to allow other Python threads to run.
 
 ## Dependencies
 
