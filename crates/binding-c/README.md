@@ -22,6 +22,7 @@ crates/binding-c/
 │   ├── config.rs       # TianyanConfigC (#[repr(C)] struct)
 │   ├── platform.rs     # TianyanPlatformC + platform functions
 │   ├── backend.rs      # TianyanBackendC + backend functions
+│   ├── noise.rs        # TianyanGateNoiseC, TianyanReadoutNoiseC, TianyanNoiseModelC, TianyanSubmitOptionsC
 │   └── task.rs         # TianyanTaskC, TianyanResultList + task/result functions
 ├── example/
 │   └── basic_usage.c   # full workflow demo (login → submit → wait → print)
@@ -66,7 +67,7 @@ Linking a Rust static library from C requires several platform-specific system l
 # From crates/binding-c/
 make          # build debug library (cargo build -p binding-c)
 make release  # build release library
-make test     # compile tests/test_api.c and run it (38/38 offline tests)
+make test     # compile tests/test_api.c and run it (63/63 offline tests)
 make example  # compile example/basic_usage.c and run it (requires TIANYAN_API_KEY)
 make clean    # remove compiled C binaries
 ```
@@ -77,11 +78,11 @@ If you prefer not to use Make, the equivalent manual commands are shown in the s
 
 ## Running the Offline Test Suite
 
-`tests/test_api.c` requires no network and no API key. It covers NULL-safety for all 38 API functions, error-path contracts, and string lifecycle.
+`tests/test_api.c` covers NULL-safety across the C API surface, noise model validation and wire JSON serialization, error-path contracts, and string lifecycle.
 
 ```bash
 make test
-# Expected last line: === Results: 38/38 passed ===
+# Expected last line: === Results: 63/63 passed ===
 ```
 
 Manual equivalent (macOS):
@@ -130,10 +131,28 @@ example/basic_usage
 | `TianyanPlatformC *` | `tianyan_platform_login()` / `from_credentials()` | `tianyan_platform_free()` |
 | `TianyanBackendC *` | `tianyan_platform_get_backend()` | `tianyan_backend_free()` |
 | `TianyanBackendC **` | `tianyan_platform_list_backends()` | `tianyan_backend_list_free(ptr, len)` |
-| `TianyanTaskC *` | `tianyan_backend_run*()` / `tianyan_platform_submit()` | `tianyan_task_free()` |
+| `char **` (native gates) | `tianyan_backend_native_gates()` | `tianyan_backend_native_gates_free(ptr, len)` |
+| `TianyanTaskC *` | `tianyan_backend_run*()` / `tianyan_platform_submit*()` | `tianyan_task_free()` |
 | `TianyanResultList *` | `tianyan_task_wait*()` / `status_snapshot()` | `tianyan_result_list_free()` |
+| `TianyanGateNoiseC *` | `tianyan_gate_noise_*()` | `tianyan_gate_noise_free()` |
+| `TianyanReadoutNoiseC *` | `tianyan_readout_noise_*()` | `tianyan_readout_noise_free()` |
+| `TianyanNoiseModelC *` | `tianyan_noise_model_new()` | `tianyan_noise_model_free()` |
 
 All `_free()` functions are **NULL-safe**.
+
+### Submit options struct (for `tianyan_swn` noisy simulation)
+
+Always initialize `TianyanSubmitOptionsC` with `tianyan_submit_options_default()` so `struct_size` is set properly:
+
+```c
+TianyanSubmitOptionsC opts = tianyan_submit_options_default();
+opts.calibration_mode = 2; /* 0=Auto, 1=Enabled, 2=Disabled */
+opts.noise = model;        /* borrowed; required for tianyan_swn */
+TianyanTaskC *task = tianyan_platform_submit_with_options(
+    platform, circuits, 1, 1000, "tianyan_swn", &opts);
+```
+
+See [docs/C.en.md](../../docs/C.en.md) for all noise constructors, rule functions, and ownership details.
 
 ### Config struct
 

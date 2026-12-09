@@ -1,6 +1,6 @@
 # cqlib-tianyan — Rust Tutorial
 
-A complete guide to using the **cqlib-tianyan** Rust library to authenticate with, submit quantum circuits to, and retrieve calibrated results from the **Tianyan Quantum Cloud Platform** (`qc.zdxlz.com`).
+A complete guide to using the **cqlib-tianyan** Rust library to authenticate with, submit quantum circuits to, run noisy simulations on, and retrieve calibrated results from the **Tianyan Quantum Cloud Platform** (`qc.zdxlz.com`).
 
 ---
 
@@ -14,7 +14,8 @@ A complete guide to using the **cqlib-tianyan** Rust library to authenticate wit
 6. [Readout Error Calibration](#6-readout-error-calibration)
 7. [Batch Submission](#7-batch-submission)
 8. [Advanced: CalibrationMode](#8-advanced-calibrationmode)
-9. [Error Handling](#9-error-handling)
+9. [Noisy Simulation (`tianyan_swn`)](#9-noisy-simulation-tianyan_swn)
+10. [Error Handling](#10-error-handling)
 
 ---
 
@@ -106,15 +107,19 @@ for b in &backends {
 
 Only `Superconducting` devices support configuration downloads and readout calibration; qubit-count queries that depend on configuration have the same restriction.
 
-Only `Superconducting` and `Simulator` devices can submit tasks; `Photonic` and `IonTrap` submissions fail locally.
+Only `Superconducting` and `Simulator` devices can submit tasks; `Photonic` and `IonTrap` submissions fail locally. Note that `tianyan_swn` is a density-matrix noisy simulator and requires a non-empty `TianyanNoiseModel` via `run_with_noise()` / `run_with_options()` (or `platform.submit_with_*()`, see [Section 9](#9-noisy-simulation-tianyan_swn)).
 
 `Auto` skips configuration download and calibration for non-superconducting devices and returns raw counts. Explicitly selecting `Enabled` on a non-superconducting device fails before submission. `Disabled` always returns raw counts. `is_available` reports running status only; it does not guarantee submission support.
 
-### 3.2 Select a specific backend
+### 3.2 Select a specific backend & inspect native gates
 
 ```rust
 let backend = platform.get_backend("tianyan-287")?;
 println!("Selected: {} ({:?})", backend.name, backend.status);
+
+// Fetch native gates from the platform catalog (works on both superconducting QPUs and simulators such as tianyan_swn)
+let native_gates = backend.native_gates()?;
+println!("Native gates: {:?}", native_gates);
 ```
 
 ### 3.3 Inspect the device topology
@@ -373,7 +378,152 @@ let results = task.wait(timeout, interval)?; // raw
 
 ---
 
-## 9. Error Handling
+## 9. Noisy Simulation (`tianyan_swn`)
+
+The Tianyan density-matrix noisy simulator (`tianyan_swn`) executes circuits with custom gate and readout noise models. Use `supports_noise_model(device_name)` to check whether a backend accepts a noise model (currently only `"tianyan_swn"` returns `true`).
+
+### 9.1 Gate noise channels (`GateNoise`)
+
+`GateNoise` provides 6 channel constructors. Every probability must lie in `[0.0, 1.0]` with at most 3 decimal places:
+
+| Constructor | Wire `noise_type` | Description |
+|-------------|-------------------|-------------|
+| `GateNoise::bit_flip(prob)` | `bitflip` | Bit-flip channel (Pauli-X error with probability `prob`) |
+| `GateNoise::phase_flip(prob)` | `phaseflip` | Phase-flip channel (Pauli-Z error with probability `prob`) |
+| `GateNoise::phase_bit_flip(prob)` | `phasebitflip` | Phase-bit-flip channel (Pauli-Y error with probability `prob`) |
+| `GateNoise::depolarizing(prob, num_qubits)` | `depolarizing` | Depolarizing channel (Qiskit convention: `prob = 1.0` yields the maximally mixed state); `num_qubits` must be `1` or `2` |
+| `GateNoise::pauli(num_qubits, ops)` | `pauli` | Custom Pauli channel with `num_qubits` (`1` or `2`) and `(operator, prob)` pairs (e.g. `[("x", 0.1), ("i", 0.9)]`); each operator has length `num_qubits` over `i/x/y/z`, no duplicate operators, and probabilities summing to `1.0` |
+| `GateNoise::damping(amplitude_prob, phase_prob, dissipation_state)` | `damping` | Combined amplitude + phase damping: `amplitude_prob` (amplitude damping), `phase_prob` (phase damping), and `dissipation_state` (excited-state population; use `0.0` for ground-state relaxation to `\|0⟩`) |
+
+### 9.2 Readout noise (`ReadoutNoise`)
+
+`ReadoutNoise` models measurement errors using a row-major 2ⁿ × 2ⁿ confusion matrix where `matrix[i][j] = P(measured = j | true = i)`. For multi-qubit rules, `qubits[0]` is the most significant bit (MSB):
+
+| Constructor | Description |
+|-------------|-------------|
+| `ReadoutNoise::single_qubit(p_0_given_1, p_1_given_0)` | Single-qubit shorthand (`p_0_given_1 = P(0\|1)`, `p_1_given_0 = P(1\|0)`) producing `[[1 - p_1_given_0, p_1_given_0], [p_0_given_1, 1 - p_0_given_1]]` |
+| `ReadoutNoise::from_matrix(matrix)` | General `n`-qubit square matrix (`dim = 2^n`, `n >= 1`) with entries in `[0.0, 1.0]`, at most 3 decimal places, and row sums equal to `1.0` |
+| `ReadoutNoise::try_from(readout_error)` | Convert directly from `cqlib_core::device::ReadoutError` |
+
+> **Strict row-sum check**: The Tianyan server checks each readout matrix row sum with strict IEEE-754 floating-point equality. `ReadoutNoise::from_matrix` enforces both exact milli-unit sum `1000` and left-fold `f64` sum `== 1.0` locally so rows like `[0.7, 0.1, 0.1, 0.1]` (which fold to `0.9999999999999999`) are caught before submission.
+
+### 9.3 Building rules & inspecting wire JSON (`TianyanNoiseModel`)
+
+`TianyanNoiseModel` attaches three rule types and automatically deduplicates identical channels when serializing (Pauli channels are deduplicated regardless of operator order):
+
+| Method | Platform rule (`add_type`) | Description |
+|--------|----------------------------|-------------|
+| `add_gate_noise(noise, gates, qubits)` | Targeted gate noise (`0`) | Applies `noise` to `gates` on the specified `qubits` |
+| `add_all_qubit_gate_noise(noise, gates)` | All-qubit gate noise (`1`) | Applies `noise` to `gates` across all qubits |
+| `add_readout_noise(noise, qubits)` | Readout noise (`2`) | Applies an `n`-qubit `ReadoutNoise` to `qubits` (`qubits.len() == noise.num_qubits()`) |
+
+- **Gate names (`IntoGateName`)**: Accepts `&str`, `String`, and `cqlib_core::circuit::StandardGate`. Gate names are lowercased and normalized to QCIS names (e.g. `SDG` → `"sd"`, `TDG` → `"td"`, `RXX`/`PAULI_RXX` → `"paulirxx"`). Unsupported QCIS gates (`StandardGate::I`, `StandardGate::GPhase`) return `TianyanError::InvalidInput`.
+- **Two-qubit arity checks**: 2-qubit `Depolarizing` / `Pauli` channels cannot be attached to known non-2-qubit gates (such as single-qubit gates `"h"`, `"x"` or 3-qubit `CCX`) or fewer than 2 target qubits.
+- **Rule uniqueness**: The Tianyan server rejects both duplicate channel definitions in `noise` and duplicate `(noise_id, add_type)` entries in `nm`. Identical channels are automatically deduplicated across distinct `add_type` values (e.g. `add_type = 0` and `1`), while adding the same channel twice under the same `add_type` fails locally (for multi-qubit readout, supply distinct per-qubit parameters or a single $2^n \times 2^n$ matrix).
+- **Debugging wire JSON**: Call `model.to_wire_json()?` to inspect the exact `noise` / `nm` payload before submitting.
+
+### 9.4 Submission rules & `SubmitOptions`
+
+All checks run locally before any HTTP request is sent:
+
+- Submitting to `tianyan_swn` **requires** a non-empty `TianyanNoiseModel`; calling `run()` / `run_raw()` fails with `TianyanError::InvalidInput` — use `run_with_noise()` / `run_with_options()` (or `platform.submit_with_*()`).
+- Passing a noise model to any other backend (such as `tianyan_sw` or superconducting hardware) fails with `TianyanError::InvalidInput`.
+- `tianyan_swn` is a simulator without hardware calibration data, so `CalibrationMode::Enabled` is rejected; use `Auto` (default) or `Disabled`.
+- Multi-batch submissions (> 50 circuits) automatically include the same `noise` and `nm` payload on every chunk.
+
+### 9.5 End-to-End Example: Bernstein–Vazirani Algorithm (Build → Compile to Backend Native Gates → Attach Noise → Submit)
+
+The example below implements the **3-bit Bernstein–Vazirani algorithm** (recovering secret string `s = "101"` using 3 data qubits + 1 ancilla qubit; noiseless execution returns `"101"` with 100% probability). It fetches `tianyan_swn`'s native gate set from the platform, compiles logical `H`/`X`/`CX` gates to the native basis with `cqlib_core::compile::compile`, derives matching 1-qubit and 2-qubit noise rules, and submits the compiled `Circuit` directly:
+
+```rust
+use cqlib_core::circuit::{Circuit, Instruction, Qubit, StandardGate};
+use cqlib_core::compile::resource::ResourcePolicy;
+use cqlib_core::compile::{CompileConfig, CompileMode, CompileTarget, compile};
+use cqlib_tianyan::{
+    CalibrationMode, GateNoise, ReadoutNoise, SubmitOptions, TianyanNoiseModel,
+};
+use std::time::Duration;
+
+// 1. Select the density-matrix noisy simulator and fetch its native gates
+let backend = platform.get_backend("tianyan_swn")?;
+let native_gates = backend.native_gates()?;
+println!("tianyan_swn native gates: {:?}", native_gates);
+
+// 2. Build a 3-bit Bernstein–Vazirani circuit for secret string s = "101"
+let secret = "101";
+let n = secret.len();
+let ancilla = Qubit::new(n as u32);
+
+let mut qc = Circuit::new(n + 1);
+qc.x(ancilla)?;
+for q in 0..=n as u32 {
+    qc.h(Qubit::new(q))?;
+}
+// Oracle: apply CX(data -> ancilla) where bit of s is '1'
+for (idx, bit) in secret.chars().rev().enumerate() {
+    if bit == '1' {
+        qc.cx(Qubit::new(idx as u32), ancilla)?;
+    }
+}
+for q in 0..n as u32 {
+    qc.h(Qubit::new(q))?;
+    qc.measure(Qubit::new(q))?;
+}
+
+// 3. Compile to the backend's native gate set (lowers H / X / CX to RZ / Y2P / Y2M / CZ)
+let compiled = compile(
+    &qc,
+    CompileConfig {
+        mode: CompileMode::Normal,
+        target: CompileTarget::Basis(native_gates.clone()),
+        resource_policy: ResourcePolicy::default(),
+    },
+)?;
+
+// 4. Build TianyanNoiseModel dynamically from the backend's native 1Q and 2Q gates
+let one_q_gates: Vec<StandardGate> = native_gates
+    .iter()
+    .filter_map(|inst| match inst {
+        Instruction::Standard(g) if g.num_qubits() == 1 => Some(*g),
+        _ => None,
+    })
+    .collect();
+let two_q_gates: Vec<StandardGate> = native_gates
+    .iter()
+    .filter_map(|inst| match inst {
+        Instruction::Standard(g) if g.num_qubits() == 2 => Some(*g),
+        _ => None,
+    })
+    .collect();
+
+let mut model = TianyanNoiseModel::new();
+model
+    .add_all_qubit_gate_noise(GateNoise::depolarizing(0.002, 1)?, one_q_gates)?
+    .add_all_qubit_gate_noise(GateNoise::depolarizing(0.01, 2)?, two_q_gates)?;
+// Configure distinct per-qubit readout error parameters for each measured qubit
+let readout_params = [(0.02, 0.01), (0.025, 0.015), (0.015, 0.01)];
+for (q, &(p0_given_1, p1_given_0)) in readout_params.iter().enumerate() {
+    model.add_readout_noise(
+        ReadoutNoise::single_qubit(p0_given_1, p1_given_0)?,
+        [q as u32],
+    )?;
+}
+
+// 5. Submit the compiled Circuit directly (CircuitInput serializes to QCIS automatically)
+let task = backend.run_with_noise(vec![compiled.circuit.into()], 2000, model.clone())?;
+let results = task.wait(Duration::from_secs(120), Duration::from_secs(5))?;
+println!("Bernstein–Vazirani noisy counts: {:?}", results[0].counts());
+
+// Or combine CalibrationMode and noise explicitly via SubmitOptions:
+let opts = SubmitOptions::new()
+    .with_calibration_mode(CalibrationMode::Disabled)
+    .with_noise(model);
+let _task2 = backend.run_with_options(vec!["H Q0\nM Q0".into()], 1000, opts)?;
+```
+
+---
+
+## 10. Error Handling
 
 All fallible operations return `Result<T, TianyanError>`. The error enum variants:
 
@@ -383,7 +533,7 @@ All fallible operations return `Result<T, TianyanError>`. The error enum variant
 | `Http(err)` | Network or HTTP-level failure |
 | `Json(err)` | Unexpected response format |
 | `DeviceNotFound(name)` | No backend with the given name |
-| `InvalidInput(msg)` | Bad arguments (empty circuit list, shots=0, etc.) |
+| `InvalidInput(msg)` | Bad arguments (empty circuit list, `shots=0`, invalid noise parameters/rules, missing noise model for `tianyan_swn`, etc.) |
 | `Timeout(duration)` | `wait()` exceeded `timeout` before results arrived |
 | `Io(err)` | Credential file read/write failure |
 

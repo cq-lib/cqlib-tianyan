@@ -1,6 +1,6 @@
 # cqlib-tianyan — C 教程
 
-本教程是使用 **cqlib-tianyan** C 绑定与**天衍量子云平台**（`qc.zdxlz.com`）交互的完整指南，涵盖认证、线路提交、结果获取以及内存管理等核心功能。C 绑定通过 `extern "C"` 接口暴露 Rust 库的全部能力，适合嵌入到任意 C/C++ 项目中使用。
+本教程是使用 **cqlib-tianyan** C 绑定与**天衍量子云平台**（`qc.zdxlz.com`）交互的完整指南，涵盖认证、线路提交、结果获取、带噪声仿真以及内存管理等核心功能。C 绑定通过 `extern "C"` 接口暴露 Rust 库的全部能力，适合嵌入到任意 C/C++ 项目中使用。
 
 ---
 
@@ -13,8 +13,9 @@
 5. [获取结果](#5-获取结果)
 6. [批量提交](#6-批量提交)
 7. [进阶：CalibrationMode](#7-进阶calibrationmode)
-8. [错误处理](#8-错误处理)
-9. [内存管理](#9-内存管理)
+8. [带噪声仿真（`tianyan_swn`）](#8-带噪声仿真tianyan_swn)
+9. [错误处理](#9-错误处理)
+10. [内存管理](#10-内存管理)
 
 ---
 
@@ -131,7 +132,7 @@ int main(void) {
 }
 ```
 
-**返回值约定**：所有可能失败的函数在失败时返回 `NULL`，错误信息通过 `tianyan_last_error()` 获取（详见[第8节](#8-错误处理)）。
+**返回值约定**：所有可能失败的函数在失败时返回 `NULL`，错误信息通过 `tianyan_last_error()` 获取（详见[第 9 节](#9-错误处理)）。
 
 ### 2.2 复用已保存的凭据
 
@@ -247,7 +248,7 @@ tianyan_backend_list_free(backends, n_backends);
 
 仅 `Superconducting` 支持下载配置和读取误差校准；依赖配置的比特数查询也仅支持超导设备。
 
-仅 `Superconducting` 和 `Simulator` 可提交任务，`Photonic` 和 `IonTrap` 在提交前报错。
+仅 `Superconducting` 和 `Simulator` 可提交任务，`Photonic` 和 `IonTrap` 在提交前报错。其中 `tianyan_swn` 是密度矩阵带噪声仿真机，提交时必须通过 `tianyan_backend_run_with_noise()` / `tianyan_backend_run_with_options()`（或对应的 `tianyan_platform_submit_with_*()`）传入非空的 `TianyanNoiseModelC`（见[第 8 节](#8-带噪声仿真tianyan_swn)）。
 
 `Auto` 对非超导设备跳过配置下载和校准，返回原始计数；非超导设备显式设置 `Enabled` 会在提交前报错。`Disabled` 始终返回原始计数。`is_available` 只反映运行状态，不代表设备支持提交任务。
 
@@ -281,6 +282,21 @@ tianyan_backend_free(backend);
 ```
 
 `tianyan_backend_num_qubits()` 仅支持超导设备，其他类型返回失败并设置错误；首次调用可能会下载并解析设备配置。它返回物理总比特数，包含禁用比特；可用拓扑比特数请通过设备配置拓扑理解。
+
+若要查询后端在平台目录中声明的**原生门集**（超导真机与 `tianyan_swn` 等仿真机均支持），调用 `tianyan_backend_native_gates()`：
+
+```c
+size_t n_native = 0;
+char **native_gates = tianyan_backend_native_gates(backend, &n_native);
+if (native_gates) {
+    printf("原生门集 (%zu 个):", n_native);
+    for (size_t i = 0; i < n_native; i++) {
+        printf(" %s", native_gates[i]);
+    }
+    printf("\n");
+    tianyan_backend_native_gates_free(native_gates, n_native);
+}
+```
 
 ### 3.3 检查后端是否可用
 
@@ -550,7 +566,151 @@ tianyan_task_free(task_raw);
 
 ---
 
-## 8. 错误处理
+## 8. 带噪声仿真（`tianyan_swn`）
+
+向天衍密度矩阵带噪声仿真机（`tianyan_swn`）提交任务时，**必须**提供非空的 `TianyanNoiseModelC`；向其他后端传入噪声模型会在发送 HTTP 前本地报错。
+
+### 8.1 门噪声与读取噪声构造器
+
+所有概率参数均需位于 `[0.0, 1.0]` 且最多 3 位小数，失败时返回 `NULL` 并设置 `tianyan_last_error()`：
+
+| 构造函数 | 返回类型 | 说明 |
+|----------|----------|------|
+| `tianyan_gate_noise_bit_flip(prob)` | `TianyanGateNoiseC *` | 比特翻转通道（`bitflip`） |
+| `tianyan_gate_noise_phase_flip(prob)` | `TianyanGateNoiseC *` | 相位翻转通道（`phaseflip`） |
+| `tianyan_gate_noise_phase_bit_flip(prob)` | `TianyanGateNoiseC *` | 相位比特翻转通道（`phasebitflip`） |
+| `tianyan_gate_noise_depolarizing(prob, num_qubits)` | `TianyanGateNoiseC *` | 去极化通道（Qiskit 约定，`num_qubits` 为 `1` 或 `2`） |
+| `tianyan_gate_noise_pauli(num_qubits, ops, probs, n_ops)` | `TianyanGateNoiseC *` | 自定义 Pauli 通道，`ops`/`probs` 为等长数组，概率和为 `1.0` |
+| `tianyan_gate_noise_damping(amplitude_prob, phase_prob, dissipation_state)` | `TianyanGateNoiseC *` | 广义振幅 + 相位阻尼通道 |
+| `tianyan_readout_noise_single_qubit(p_0_given_1, p_1_given_0)` | `TianyanReadoutNoiseC *` | 单比特读取混淆矩阵 `[[1 - p_1_given_0, p_1_given_0], [p_0_given_1, 1 - p_0_given_1]]` |
+| `tianyan_readout_noise_from_matrix(matrix, dim)` | `TianyanReadoutNoiseC *` | 行主序平铺数组 `double[dim * dim]`（`dim = 2^n >= 2`），每行和需同时满足十进制与严格 IEEE-754 `== 1.0` |
+
+### 8.2 噪声模型与规则 API
+
+`tianyan_noise_model_add_*()` **借用**通道指针（内部深拷贝），调用方可在添加后继续复用或立即独立释放通道句柄：
+
+| 函数 | 说明 |
+|------|------|
+| `tianyan_noise_model_new()` / `tianyan_noise_model_free(model)` | 创建与释放空噪声模型 |
+| `tianyan_noise_model_add_gate_noise(model, noise, gates, n_gates, qubits, n_qubits)` | 指定门 + 指定比特门噪声（`add_type = 0`）；门名自动转小写并归一 QCIS 别名（如 `SDG` → `"sd"`、`TDG` → `"td"`、`RXX`/`PAULI_RXX` → `"paulirxx"`） |
+| `tianyan_noise_model_add_all_qubit_gate_noise(model, noise, gates, n_gates)` | 全部比特上的指定门噪声（`add_type = 1`） |
+| `tianyan_noise_model_add_readout_noise(model, noise, qubits, n_qubits)` | 读取混淆矩阵噪声（`add_type = 2`），要求 `n_qubits == tianyan_readout_noise_num_qubits(noise)`，`qubits[0]` 为 MSB |
+| `tianyan_noise_model_len(model)` / `tianyan_noise_model_is_empty(model)` | 查询已添加的规则数量与是否为空 |
+| `tianyan_noise_model_to_json(model)` | 导出天衍 `{"noise": ..., "nm": ...}` JSON 字符串（调用方须用 `tianyan_string_free()` 释放） |
+
+> **约束提醒**：2-qubit `depolarizing` / `pauli` 通道不能绑定到已知非 2-qubit 门（如单比特门或三比特 `CCX`）或少于 2 个比特；天衍服务端既不允许重复通道定义，也不允许同一通道重复添加到相同 `add_type`（多比特独立读取噪声请为各比特提供独立误差参数，或改用 $2^n \times 2^n$ 联合读取矩阵）；单批超过 50 条线路拆批提交时会自动为每批携带相同的噪声载荷。
+
+### 8.3 `TianyanSubmitOptionsC` 与提交接口
+
+`TianyanSubmitOptionsC` 携带 `struct_size` 字段用于保证 ABI 向前兼容，**请始终使用 `tianyan_submit_options_default()` 初始化**：
+
+```c
+TianyanSubmitOptionsC opts = tianyan_submit_options_default();
+opts.calibration_mode = 2;  /* 0=Auto, 1=Enabled, 2=Disabled */
+opts.noise = model;         /* 借用指针；提交期间有效即可 */
+```
+
+提供 4 个带噪声 / 选项的提交函数（全部返回需由 `tianyan_task_free()` 释放的 `TianyanTaskC *`）：
+
+- `tianyan_backend_run_with_noise(backend, circuits, n_circuits, shots, noise)`
+- `tianyan_backend_run_with_options(backend, circuits, n_circuits, shots, options)`
+- `tianyan_platform_submit_with_noise(platform, circuits, n_circuits, shots, device_name, noise)`
+- `tianyan_platform_submit_with_options(platform, circuits, n_circuits, shots, device_name, options)`
+
+### 8.4 完整示例（含错误检查与资源释放）
+
+```c
+TianyanNoiseModelC   *model = NULL;
+TianyanGateNoiseC    *bf    = NULL;
+TianyanGateNoiseC    *dep2  = NULL;
+TianyanReadoutNoiseC *ro    = NULL;
+TianyanTaskC         *task  = NULL;
+TianyanResultList    *res   = NULL;
+char                 *json  = NULL;
+
+model = tianyan_noise_model_new();
+bf    = tianyan_gate_noise_bit_flip(0.05);
+dep2  = tianyan_gate_noise_depolarizing(0.03, 2);
+ro    = tianyan_readout_noise_single_qubit(0.02, 0.01);
+if (!model || !bf || !dep2 || !ro) { goto cleanup; }
+
+const char *single_gates[] = {"H", "X"};
+const char *two_q_gates[]  = {"cz"};
+uint32_t    qubits_01[]    = {0, 1};
+uint32_t    qubit_0[]      = {0};
+
+if (!tianyan_noise_model_add_gate_noise(model, bf, single_gates, 2, qubits_01, 2)) { goto cleanup; }
+if (!tianyan_noise_model_add_all_qubit_gate_noise(model, dep2, two_q_gates, 1))   { goto cleanup; }
+if (!tianyan_noise_model_add_readout_noise(model, ro, qubit_0, 1))                 { goto cleanup; }
+
+/* 可选：打印序列化后的天衍噪声 JSON */
+json = tianyan_noise_model_to_json(model);
+if (json) { printf("wire noise: %s\n", json); }
+
+TianyanSubmitOptionsC opts = tianyan_submit_options_default();
+opts.calibration_mode = 2; /* Disabled */
+opts.noise = model;
+
+const char *circuits[] = {"H Q0\nM Q0"};
+task = tianyan_platform_submit_with_options(
+    platform, circuits, 1, 1000, "tianyan_swn", &opts);
+if (!task) { goto cleanup; }
+
+res = tianyan_task_wait(task, 120.0, 5.0);
+if (!res) { goto cleanup; }
+
+/* ... 读取结果 ... */
+
+cleanup:
+    tianyan_string_free(json);
+    tianyan_result_list_free(res);
+    tianyan_task_free(task);
+    tianyan_readout_noise_free(ro);
+    tianyan_gate_noise_free(dep2);
+    tianyan_gate_noise_free(bf);
+    tianyan_noise_model_free(model);
+```
+
+### 8.5 与 `cqlib` C 编译器衔接（从后端取原生门集 → 编译 → 提交）
+
+`cqlib-tianyan` C 库可独立运行，无需强制链接 `cqlib` C 库。如果项目同时链接了 `cqlib`（`#include <cqlib_c.h>`），可将逻辑算法线路（例如 3 比特 Bernstein–Vazirani 线路）直接按 `tianyan_backend_native_gates()` 返回的门集编译，再导出 QCIS 提交到 `tianyan_swn`：
+
+```c
+/* 需同时包含 #include <cqlib_c.h> 和 #include "cqlib_tianyan.h" */
+size_t n_native = 0;
+char **native_gates = tianyan_backend_native_gates(backend, &n_native);
+
+/* 1. 使用 cqlib C API 构建逻辑算法线路 qc（如 3 比特 Bernstein–Vazirani 线路） */
+/* CCircuit *qc = circuit_new(4); ... */
+
+/* 2. 按后端原生门集做量子门编译并导出 QCIS 字符串 */
+CCompileResult *comp_res = compile_with_basis(
+    qc,
+    COMPILE_MODE_NORMAL,
+    (const char *const *)native_gates,
+    n_native,
+    NULL /* 使用默认 ResourcePolicy */
+);
+CCircuit *compiled = compile_result_circuit(comp_res);
+char *qcis_str = qcis_dumps(compiled);
+
+/* 3. 将编译后的 QCIS 配合 TianyanNoiseModelC 提交给 tianyan_swn */
+const char *circuits[] = { qcis_str };
+TianyanTaskC *task = tianyan_backend_run_with_noise(backend, circuits, 1, 2000, model);
+
+/* 释放两侧资源（注意字符串须用各自库的释放函数） */
+tianyan_task_free(task);
+cqlib_string_free(qcis_str);
+circuit_free(compiled);
+compile_result_free(comp_res);
+tianyan_backend_native_gates_free(native_gates, n_native);
+```
+
+> **释放函数区分**：`qcis_dumps()` 返回的字符串归 `cqlib` 分配，须调用 `cqlib_string_free()`；`tianyan_backend_native_gates()` 与 `tianyan_noise_model_to_json()` 返回的内存归 `cqlib-tianyan` 分配，须分别调用 `tianyan_backend_native_gates_free()` 与 `tianyan_string_free()`。
+
+---
+
+## 9. 错误处理
 
 C API 使用**线程局部错误字符串**传递错误信息，类似 `errno` 的设计：
 
@@ -559,7 +719,7 @@ C API 使用**线程局部错误字符串**传递错误信息，类似 `errno` �
 - 错误字符串是堆分配的，**必须**用 `tianyan_string_free()` 释放
 - `tianyan_error_clear()` 清除当前线程的错误状态
 
-### 8.1 标准错误检查模式
+### 9.1 标准错误检查模式
 
 ```c
 /* 辅助函数：打印最后一条错误并返回 1（用于错误退出宏） */
@@ -581,7 +741,7 @@ if (!platform) {
 }
 ```
 
-### 8.2 手动错误检查
+### 9.2 手动错误检查
 
 ```c
 TianyanBackendC *backend = tianyan_platform_get_backend(platform, "tianyan-287");
@@ -596,7 +756,7 @@ if (!backend) {
 }
 ```
 
-### 8.3 清除错误状态
+### 9.3 清除错误状态
 
 ```c
 /* 在需要区分"无错误"与"有错误"时，先清除旧错误再执行操作 */
@@ -611,7 +771,7 @@ if (!p) {
 }
 ```
 
-### 8.4 常见错误场景
+### 9.4 常见错误场景
 
 | 场景 | 返回值 | 错误信息特征 |
 |------|--------|--------------|
@@ -619,29 +779,34 @@ if (!p) {
 | 网络连接失败 | `NULL` | 连接超时或拒绝 |
 | 凭据文件不存在 | `NULL` | 文件路径相关 |
 | 后端名称不存在 | `NULL` | 设备未找到 |
-| `circuits` 为空数组 | `NULL` | 参数无效 |
-| `shots` 为 0 | `NULL` | 参数无效 |
+| `circuits` 为空数组 / `shots` 为 0 | `NULL` | 参数无效 |
+| 噪声概率越界 / 规则非法 / `tianyan_swn` 缺噪声 | `NULL` / `false` | 噪声校验或提交约束相关 |
 | 等待超时 | `NULL` | 超时相关 |
 
 ---
 
-## 9. 内存管理
+## 10. 内存管理
 
 C API 有明确的内存所有权规则，理解这些规则是正确使用 API 的关键。
 
-### 9.1 所有权规则总表
+### 10.1 所有权规则总表
 
 | 函数 / 类型 | 返回类型 | 谁负责释放 | 释放方式 |
 |-------------|----------|------------|----------|
 | `tianyan_platform_login()` | `TianyanPlatformC *` | 调用方 | `tianyan_platform_free()` |
 | `tianyan_platform_list_backends()` | `TianyanBackendC **` | 调用方 | `tianyan_backend_list_free(ptr, len)` |
 | `tianyan_platform_get_backend()` | `TianyanBackendC *` | 调用方 | `tianyan_backend_free()` |
-| `tianyan_platform_submit()` | `TianyanTaskC *` | 调用方 | `tianyan_task_free()` |
-| `tianyan_backend_run()` | `TianyanTaskC *` | 调用方 | `tianyan_task_free()` |
-| `tianyan_task_wait()` | `TianyanResultList *` | 调用方 | `tianyan_result_list_free()` |
+| `tianyan_backend_native_gates()` | `char **` | 调用方 | `tianyan_backend_native_gates_free(ptr, len)` |
+| `tianyan_platform_submit*()` | `TianyanTaskC *` | 调用方 | `tianyan_task_free()` |
+| `tianyan_backend_run*()` | `TianyanTaskC *` | 调用方 | `tianyan_task_free()` |
+| `tianyan_gate_noise_*()` | `TianyanGateNoiseC *` | 调用方 | `tianyan_gate_noise_free()` |
+| `tianyan_readout_noise_*()` | `TianyanReadoutNoiseC *` | 调用方 | `tianyan_readout_noise_free()` |
+| `tianyan_noise_model_new()` | `TianyanNoiseModelC *` | 调用方 | `tianyan_noise_model_free()` |
+| `tianyan_task_wait*()` | `TianyanResultList *` | 调用方 | `tianyan_result_list_free()` |
 | `tianyan_task_ids()` | `char **` | 调用方 | `tianyan_task_ids_free(ptr, len)` |
 | `tianyan_last_error()` | `char *` | 调用方 | `tianyan_string_free()` |
 | `tianyan_result_counts_json()` | `char *` | 调用方 | `tianyan_string_free()` |
+| `tianyan_noise_model_to_json()` | `char *` | 调用方 | `tianyan_string_free()` |
 | `tianyan_backend_name()` | `const char *` | **不需要释放** | 生命周期同 backend 对象 |
 | `tianyan_backend_display_name()` | `const char *` | **不需要释放** | 生命周期同 backend 对象 |
 | `tianyan_result_task_id()` | `const char *` | **不需要释放** | 生命周期同 result list 对象 |
@@ -652,7 +817,7 @@ C API 有明确的内存所有权规则，理解这些规则是正确使用 API 
 - 返回 `const char *`（常量指针）：调用方**不拥有**，生命周期绑定到父对象
 - 所有 `_free()` 函数均为 NULL 安全（传入 `NULL` 不会崩溃）
 
-### 9.2 正确的资源释放顺序
+### 10.2 正确的资源释放顺序
 
 建议按照与分配相反的顺序释放资源：
 
@@ -671,7 +836,7 @@ tianyan_backend_list_free(backends, n_backends); /* 4. 释放后端列表（若�
 tianyan_platform_free(platform);    /* 5. 最后释放平台 */
 ```
 
-### 9.3 字符串释放示例
+### 10.3 字符串释放示例
 
 ```c
 /* tianyan_result_counts_json 返回堆分配字符串 → 必须释放 */
@@ -688,7 +853,7 @@ printf("名称: %s\n", name);    /* 直接使用，无需释放 */
 /* 注意：backend 被释放后，name 指针立即失效 */
 ```
 
-### 9.4 错误路径的资源管理
+### 10.4 错误路径的资源管理
 
 在错误路径中确保所有已分配的资源都被正确释放：
 
