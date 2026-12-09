@@ -609,7 +609,7 @@ mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -692,10 +692,13 @@ mod tests {
                 access_token: "test-token".into(),
                 token_obtained_at: now,
             };
+            static CREDS_SEQ: AtomicUsize = AtomicUsize::new(0);
+            let seq = CREDS_SEQ.fetch_add(1, Ordering::Relaxed);
             let creds_path = std::env::temp_dir().join(format!(
-                "cqlib_tianyan_c_test_creds_{}_{}.json",
+                "cqlib_tianyan_c_test_creds_{}_{}_{}.json",
                 std::process::id(),
-                now
+                now,
+                seq
             ));
             std::fs::write(&creds_path, serde_json::to_string(&creds).unwrap()).unwrap();
 
@@ -910,6 +913,215 @@ mod tests {
         tianyan_readout_noise_free(ro);
         tianyan_noise_model_free(model);
         tianyan_backend_free(backend);
+        tianyan_platform_free(platform);
+    }
+
+    #[test]
+    fn c_borrowed_strings_are_nul_terminated_and_list_frees_match_layout() {
+        use crate::backend::{
+            tianyan_backend_display_name, tianyan_backend_list_free, tianyan_backend_name,
+        };
+        use crate::platform::{tianyan_platform_list_backends, tianyan_platform_submit};
+        use crate::task::{tianyan_task_device_name, tianyan_task_ids, tianyan_task_ids_free};
+
+        let server = LoopbackServer::new(vec![
+            // Exercise public list_backends + list_free pairing with multiple items
+            // (explicit capacity > len layout matching is tested in error::tests).
+            json!({"code": 0, "data": [
+                {"code": "tianyan_sw", "name": "Tianyan SW", "status": 0},
+                {"code": "tianyan_swn", "name": "Tianyan SWN", "status": 0},
+                {"code": "tianyan-287", "name": "Tianyan 287", "status": 0}
+            ]}),
+            // Empty list response.
+            json!({"code": 0, "data": []}),
+            // Multi-circuit submission (3 circuits) for task_device_name & task_ids.
+            json!({"code": 0, "data": {"query_ids": ["q-1", "q-2", "q-3"]}}),
+        ]);
+        let platform = server.make_platform_ptr();
+
+        // 1. list_backends (3 items): verify NUL-terminated name/display_name and safe free.
+        let mut n_backends = 0usize;
+        let backends = tianyan_platform_list_backends(platform, &mut n_backends);
+        assert!(!backends.is_null(), "err: {:?}", take_last_error());
+        assert_eq!(n_backends, 3);
+        let expected = [
+            ("tianyan_sw", "Tianyan SW"),
+            ("tianyan_swn", "Tianyan SWN"),
+            ("tianyan-287", "Tianyan 287"),
+        ];
+        for (i, (exp_code, exp_display)) in expected.iter().enumerate() {
+            let b = unsafe { *backends.add(i) };
+            let name_ptr = tianyan_backend_name(b);
+            let disp_ptr = tianyan_backend_display_name(b);
+            assert!(!name_ptr.is_null());
+            assert!(!disp_ptr.is_null());
+            let name = unsafe { CStr::from_ptr(name_ptr) }.to_str().unwrap();
+            let disp = unsafe { CStr::from_ptr(disp_ptr) }.to_str().unwrap();
+            assert_eq!(name, *exp_code);
+            assert_eq!(disp, *exp_display);
+            assert_eq!(unsafe { *name_ptr.add(exp_code.len()) }, 0);
+            assert_eq!(unsafe { *disp_ptr.add(exp_display.len()) }, 0);
+        }
+        tianyan_backend_list_free(backends, n_backends);
+
+        // 2. Empty list_backends: non-null pointer + len == 0, safe free.
+        let mut empty_len = 42usize;
+        let empty_backends = tianyan_platform_list_backends(platform, &mut empty_len);
+        assert!(!empty_backends.is_null(), "err: {:?}", take_last_error());
+        assert_eq!(empty_len, 0);
+        tianyan_backend_list_free(empty_backends, empty_len);
+
+        // 3. Submit 3 circuits: verify NUL-terminated task_device_name and task_ids free.
+        let c1 = CString::new("H Q0\nM Q0").unwrap();
+        let c2 = CString::new("X Q0\nM Q0").unwrap();
+        let c3 = CString::new("Y Q0\nM Q0").unwrap();
+        let circuits = [c1.as_ptr(), c2.as_ptr(), c3.as_ptr()];
+        let dev = CString::new("tianyan_sw").unwrap();
+        let task = tianyan_platform_submit(platform, circuits.as_ptr(), 3, 100, dev.as_ptr());
+        assert!(!task.is_null(), "err: {:?}", take_last_error());
+
+        let task_dev_ptr = tianyan_task_device_name(task);
+        assert!(!task_dev_ptr.is_null());
+        let task_dev = unsafe { CStr::from_ptr(task_dev_ptr) }.to_str().unwrap();
+        assert_eq!(task_dev, "tianyan_sw");
+        assert_eq!(unsafe { *task_dev_ptr.add("tianyan_sw".len()) }, 0);
+
+        let mut n_ids = 0usize;
+        let ids = tianyan_task_ids(task, &mut n_ids);
+        assert!(!ids.is_null());
+        assert_eq!(n_ids, 3);
+        let got_ids: Vec<String> = (0..n_ids)
+            .map(|i| {
+                unsafe { CStr::from_ptr(*ids.add(i)) }
+                    .to_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(got_ids, vec!["q-1", "q-2", "q-3"]);
+        tianyan_task_ids_free(ids, n_ids);
+
+        tianyan_task_free(task);
+        tianyan_platform_free(platform);
+    }
+
+    #[test]
+    fn c_apis_consistently_reject_interior_nul_strings() {
+        use crate::backend::{
+            tianyan_backend_display_name, tianyan_backend_list_free, tianyan_backend_name,
+        };
+        use crate::platform::{tianyan_platform_list_backends, tianyan_platform_submit};
+        use crate::task::{
+            tianyan_result_list_free, tianyan_result_list_len, tianyan_result_task_id,
+            tianyan_task_ids, tianyan_task_status_snapshot,
+        };
+
+        let server = LoopbackServer::new(vec![
+            // 1. Submit returning an unrepresentable interior-NUL query ID alongside a normal ID.
+            json!({"code": 0, "data": {"query_ids": ["q-1", "q-\u{0000}1"]}}),
+            // 2. Result query returning both "q-1" and "q-\u00001" — must reject rather than collide.
+            json!({"code": 0, "data": {"experimentResultModelList": [
+                {"experimentTaskId": "q-1", "resultStatus": [[0], [0], [1]]},
+                {"experimentTaskId": "q-\u{0000}1", "resultStatus": [[0], [1], [1]]}
+            ]}}),
+            // 3. Result query with clean distinct IDs succeeds and returns NUL-terminated IDs.
+            json!({"code": 0, "data": {"experimentResultModelList": [
+                {"experimentTaskId": "q-1", "resultStatus": [[0], [0], [1]]},
+                {"experimentTaskId": "q-2", "resultStatus": [[0], [1], [1]]}
+            ]}}),
+            // 4. list_backends with an interior-NUL backend code fails cleanly without leaking.
+            json!({"code": 0, "data": [
+                {"code": "tianyan_sw", "name": "Tianyan SW", "status": 0},
+                {"code": "tianyan_bad\u{0000}dev", "name": "Broken", "status": 0}
+            ]}),
+            // 5. list_backends with a healthy backend + one interior-NUL display_name
+            // succeeds, falling back only that display_name to its machine code.
+            json!({"code": 0, "data": [
+                {"code": "tianyan_sw", "name": "Tianyan SW", "status": 0},
+                {"code": "tianyan_swn", "name": "Tianyan\u{0000}SWN", "status": 0}
+            ]}),
+        ]);
+        let platform = server.make_platform_ptr();
+
+        let c1 = CString::new("H Q0\nM Q0").unwrap();
+        let c2 = CString::new("X Q0\nM Q0").unwrap();
+        let circuits = [c1.as_ptr(), c2.as_ptr()];
+        let dev = CString::new("tianyan_sw").unwrap();
+        let task = tianyan_platform_submit(platform, circuits.as_ptr(), 2, 100, dev.as_ptr());
+        assert!(!task.is_null(), "err: {:?}", take_last_error());
+
+        // 1. tianyan_task_ids rejects interior NUL instead of returning a NULL element.
+        let mut n_ids = 99usize;
+        let ids = tianyan_task_ids(task, &mut n_ids);
+        assert!(ids.is_null());
+        let err = take_last_error().unwrap();
+        assert!(err.contains("task_ids[1]"), "unexpected err: {err}");
+        assert!(err.contains("interior NUL"), "unexpected err: {err}");
+
+        // 2. tianyan_task_status_snapshot rejects interior NUL instead of colliding "q-\01" -> "q-1".
+        let bad_results = tianyan_task_status_snapshot(task);
+        assert!(bad_results.is_null());
+        let err = take_last_error().unwrap();
+        assert!(err.contains("results[1].task_id"), "unexpected err: {err}");
+        assert!(err.contains("interior NUL"), "unexpected err: {err}");
+
+        // 3. Valid distinct IDs succeed with NUL-terminated task IDs.
+        let good_results = tianyan_task_status_snapshot(task);
+        assert!(!good_results.is_null(), "err: {:?}", take_last_error());
+        assert_eq!(tianyan_result_list_len(good_results), 2);
+        let id0 = unsafe { CStr::from_ptr(tianyan_result_task_id(good_results, 0)) }
+            .to_str()
+            .unwrap();
+        let id1 = unsafe { CStr::from_ptr(tianyan_result_task_id(good_results, 1)) }
+            .to_str()
+            .unwrap();
+        assert_eq!(id0, "q-1");
+        assert_eq!(id1, "q-2");
+        tianyan_result_list_free(good_results);
+
+        // 4. list_backends rejects interior-NUL backend names cleanly.
+        let mut n_backends = 99usize;
+        let bad_backends = tianyan_platform_list_backends(platform, &mut n_backends);
+        assert!(bad_backends.is_null());
+        let err = take_last_error().unwrap();
+        assert!(err.contains("backend name"), "unexpected err: {err}");
+        assert!(err.contains("interior NUL"), "unexpected err: {err}");
+
+        // 5. Malformed display_name falls back to machine code without breaking discovery
+        // of healthy backends in the same list.
+        let mut n_mixed = 0usize;
+        let mixed = tianyan_platform_list_backends(platform, &mut n_mixed);
+        assert!(!mixed.is_null(), "err: {:?}", take_last_error());
+        assert_eq!(n_mixed, 2);
+        let b0 = unsafe { *mixed.add(0) };
+        let b1 = unsafe { *mixed.add(1) };
+        assert_eq!(
+            unsafe { CStr::from_ptr(tianyan_backend_name(b0)) }
+                .to_str()
+                .unwrap(),
+            "tianyan_sw"
+        );
+        assert_eq!(
+            unsafe { CStr::from_ptr(tianyan_backend_display_name(b0)) }
+                .to_str()
+                .unwrap(),
+            "Tianyan SW"
+        );
+        assert_eq!(
+            unsafe { CStr::from_ptr(tianyan_backend_name(b1)) }
+                .to_str()
+                .unwrap(),
+            "tianyan_swn"
+        );
+        assert_eq!(
+            unsafe { CStr::from_ptr(tianyan_backend_display_name(b1)) }
+                .to_str()
+                .unwrap(),
+            "tianyan_swn"
+        );
+        tianyan_backend_list_free(mixed, n_mixed);
+
+        tianyan_task_free(task);
         tianyan_platform_free(platform);
     }
 }
