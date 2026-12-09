@@ -289,4 +289,8 @@ target
 **/mutants.out*/
 
 
+# C binding compiled test and example binaries
+crates/binding-c/tests/test_api
+crates/binding-c/example/basic_usage
+
 .DS_Store

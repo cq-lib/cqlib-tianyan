@@ -26,17 +26,22 @@
 //! | `DeviceType` | `backend.rs` |
 //! | `DeviceToll` | `backend.rs` |
 //! | `CalibrationMode` | `backend.rs` |
+//! | `GateNoise` | `noise.rs` |
+//! | `ReadoutNoise` | `noise.rs` |
+//! | `TianyanNoiseModel` | `noise.rs` |
 //! | `TianyanError` | `error.rs` |
 
 pub mod backend;
 pub mod config;
 pub mod error;
+pub mod noise;
 pub mod platform;
 pub mod task;
 
 use backend::{PyCalibrationMode, PyDeviceStatus, PyDeviceToll, PyDeviceType, PyTianyanBackend};
 use config::PyTianyanConfig;
 use error::PyTianyanError;
+use noise::{PyGateNoise, PyReadoutNoise, PyTianyanNoiseModel};
 use platform::PyTianyanPlatform;
 use pyo3::prelude::*;
 use task::PyTaskHandle;
@@ -56,6 +61,9 @@ fn binding_python(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDeviceType>()?;
     m.add_class::<PyDeviceToll>()?;
     m.add_class::<PyCalibrationMode>()?;
+    m.add_class::<PyGateNoise>()?;
+    m.add_class::<PyReadoutNoise>()?;
+    m.add_class::<PyTianyanNoiseModel>()?;
 
     Ok(())
 }

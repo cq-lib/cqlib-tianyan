@@ -9,22 +9,21 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
-/* ── Opaque handle types ─────────────────────────────────────────────────── */
-
-/** Opaque handle for TianyanBackend.  Use tianyan_backend_* functions. */
-typedef struct TianyanBackendC TianyanBackendC;
-
-/** Opaque handle for TianyanTask.  Use tianyan_task_* functions. */
-typedef struct TianyanTaskC TianyanTaskC;
-
-/** Opaque list of execution results.  Use tianyan_result_* functions. */
-typedef struct TianyanResultList TianyanResultList;
-
 
 /*
  Opaque wrapper around [`TianyanBackend`] for C callers.
  */
 typedef struct TianyanBackendC TianyanBackendC;
+
+/*
+ Opaque wrapper around [`GateNoise`] for C callers.
+ */
+typedef struct TianyanGateNoiseC TianyanGateNoiseC;
+
+/*
+ Opaque wrapper around [`TianyanNoiseModel`] for C callers.
+ */
+typedef struct TianyanNoiseModelC TianyanNoiseModelC;
 
 /*
  Opaque handle to the Tianyan platform client.
@@ -33,6 +32,11 @@ typedef struct TianyanBackendC TianyanBackendC;
  Must be freed with `tianyan_platform_free()`.
  */
 typedef struct TianyanPlatformC TianyanPlatformC;
+
+/*
+ Opaque wrapper around [`ReadoutNoise`] for C callers.
+ */
+typedef struct TianyanReadoutNoiseC TianyanReadoutNoiseC;
 
 /*
  A list of [`ExecutionResult`] returned by `tianyan_task_wait()` / `tianyan_task_status_snapshot()`.
@@ -47,6 +51,30 @@ typedef struct TianyanResultList TianyanResultList;
  Opaque wrapper around [`TaskHandle`] for C callers.
  */
 typedef struct TianyanTaskC TianyanTaskC;
+
+/*
+ Submission options for `tianyan_backend_run_with_options()` and
+ `tianyan_platform_submit_with_options()`.
+
+ Initialise with `tianyan_submit_options_default()`.
+ */
+typedef struct TianyanSubmitOptionsC {
+  /*
+   Size of this struct in bytes (`sizeof(TianyanSubmitOptionsC)`), used for
+   ABI version validation. Set automatically by `tianyan_submit_options_default()`;
+   `0` is also accepted for zero-initialised v1 structs.
+   */
+  uintptr_t struct_size;
+  /*
+   Readout calibration mode: `0 = Auto`, `1 = Enabled`, `2 = Disabled`.
+   */
+  int calibration_mode;
+  /*
+   Optional Tianyan noise model (borrowed; `NULL` = no noise).
+   Required for `tianyan_swn`; rejected on all other backends.
+   */
+  const struct TianyanNoiseModelC *noise;
+} TianyanSubmitOptionsC;
 
 /*
  Runtime configuration for the Tianyan platform client.
@@ -71,6 +99,10 @@ typedef struct TianyanConfigC {
    */
   bool auto_refresh;
 } TianyanConfigC;
+
+#ifdef __cplusplus
+extern "C" {
+#endif // __cplusplus
 
 /*
  Return the machine-code identifier of the backend (e.g. `"tianyan-287"`).
@@ -144,6 +176,27 @@ bool tianyan_backend_is_available(const struct TianyanBackendC *backend);
 bool tianyan_backend_num_qubits(const struct TianyanBackendC *backend, uintptr_t *out_num_qubits);
 
 /*
+ Fetch the native gate names supported by this backend from the platform catalog.
+
+ Works for any backend present in the platform gate catalog — including
+ superconducting devices and simulators such as `tianyan_swn`.
+
+ Writes the number of gates to `*out_len` and returns a heap-allocated array
+ of null-terminated gate name strings (e.g. `"RZ"`, `"X2P"`, `"CZ"`).
+ Free the returned array and strings with `tianyan_backend_native_gates_free(gates, len)`.
+
+ Returns `NULL` on error; call `tianyan_last_error()` for details.
+ */
+char **tianyan_backend_native_gates(const struct TianyanBackendC *backend, uintptr_t *out_len);
+
+/*
+ Free an array of gate name strings returned by `tianyan_backend_native_gates()`.
+
+ Passing `NULL` or `len == 0` is safe and does nothing.
+ */
+void tianyan_backend_native_gates_free(char **gates, uintptr_t len);
+
+/*
  Free a `TianyanBackend` returned by any API function.
 
  Passing `NULL` is safe and does nothing.
@@ -195,6 +248,33 @@ struct TianyanTaskC *tianyan_backend_run_with_mode(const struct TianyanBackendC 
                                                    int mode);
 
 /*
+ Submit circuits on this backend with explicit submission options
+ (calibration mode and optional `TianyanNoiseModelC`).
+
+ Pass `NULL` for `options` to use default options (`Auto` calibration, no noise).
+ Returns a heap-allocated `TianyanTaskC` on success, `NULL` on error.
+ The caller must free the returned pointer with `tianyan_task_free()`.
+ */
+struct TianyanTaskC *tianyan_backend_run_with_options(const struct TianyanBackendC *backend,
+                                                      const char *const *circuits,
+                                                      uintptr_t n_circuits,
+                                                      uintptr_t shots,
+                                                      const struct TianyanSubmitOptionsC *options);
+
+/*
+ Submit circuits on this backend with a `TianyanNoiseModelC` (for `tianyan_swn`).
+
+ `noise` is borrowed (cloned internally) and must not be `NULL`.
+ Returns a heap-allocated `TianyanTaskC` on success, `NULL` on error.
+ The caller must free the returned pointer with `tianyan_task_free()`.
+ */
+struct TianyanTaskC *tianyan_backend_run_with_noise(const struct TianyanBackendC *backend,
+                                                    const char *const *circuits,
+                                                    uintptr_t n_circuits,
+                                                    uintptr_t shots,
+                                                    const struct TianyanNoiseModelC *noise);
+
+/*
  Retrieve the last error message set on this thread.
 
  Returns `NULL` if no error has occurred since the last successful call.
@@ -214,6 +294,187 @@ void tianyan_error_clear(void);
  Passing `NULL` is safe and does nothing.
  */
 void tianyan_string_free(char *s);
+
+/*
+ Return default submission options (`struct_size = sizeof(...)`,
+ `calibration_mode = 0 [Auto]`, `noise = NULL`).
+ */
+struct TianyanSubmitOptionsC tianyan_submit_options_default(void);
+
+/*
+ Create a bit-flip gate noise channel (`noise_type = "bitflip"`).
+
+ `prob` must be in `[0.0, 1.0]` with at most 3 decimal places.
+ Returns `NULL` on error; call `tianyan_last_error()` for details.
+ The caller must free the returned handle with `tianyan_gate_noise_free()`.
+ */
+struct TianyanGateNoiseC *tianyan_gate_noise_bit_flip(double prob);
+
+/*
+ Create a phase-flip gate noise channel (`noise_type = "phaseflip"`).
+
+ `prob` must be in `[0.0, 1.0]` with at most 3 decimal places.
+ Returns `NULL` on error; call `tianyan_last_error()` for details.
+ The caller must free the returned handle with `tianyan_gate_noise_free()`.
+ */
+struct TianyanGateNoiseC *tianyan_gate_noise_phase_flip(double prob);
+
+/*
+ Create a bit-phase-flip gate noise channel (`noise_type = "phasebitflip"`).
+
+ `prob` must be in `[0.0, 1.0]` with at most 3 decimal places.
+ Returns `NULL` on error; call `tianyan_last_error()` for details.
+ The caller must free the returned handle with `tianyan_gate_noise_free()`.
+ */
+struct TianyanGateNoiseC *tianyan_gate_noise_phase_bit_flip(double prob);
+
+/*
+ Create a 1- or 2-qubit depolarizing gate noise channel (`noise_type = "depolarizing"`).
+
+ - `prob`: depolarization parameter in `[0.0, 1.0]` with at most 3 decimal places
+   (Tianyan/Qiskit convention: `1.0` maps any state to the maximally mixed state).
+ - `num_qubits`: must be `1` or `2`.
+
+ Returns `NULL` on error; call `tianyan_last_error()` for details.
+ The caller must free the returned handle with `tianyan_gate_noise_free()`.
+ */
+struct TianyanGateNoiseC *tianyan_gate_noise_depolarizing(double prob, uint8_t num_qubits);
+
+/*
+ Create a 1- or 2-qubit general Pauli gate noise channel (`noise_type = "pauli"`).
+
+ - `num_qubits`: must be `1` or `2`.
+ - `ops`: array of `n_ops` null-terminated Pauli operator strings (e.g. `"x"`, `"ii"`).
+   Strings are normalized to lowercase automatically.
+ - `probs`: parallel array of `n_ops` probabilities (each in `[0.0, 1.0]`, at most
+   3 decimal places, summing to `1.0`).
+ - `n_ops`: number of Pauli terms (must be > 0).
+
+ Returns `NULL` on error; call `tianyan_last_error()` for details.
+ The caller must free the returned handle with `tianyan_gate_noise_free()`.
+ */
+struct TianyanGateNoiseC *tianyan_gate_noise_pauli(uint8_t num_qubits,
+                                                   const char *const *ops,
+                                                   const double *probs,
+                                                   uintptr_t n_ops);
+
+/*
+ Create a combined amplitude/phase damping gate noise channel (`noise_type = "damping"`).
+
+ All three parameters must be in `[0.0, 1.0]` with at most 3 decimal places.
+ Returns `NULL` on error; call `tianyan_last_error()` for details.
+ The caller must free the returned handle with `tianyan_gate_noise_free()`.
+ */
+struct TianyanGateNoiseC *tianyan_gate_noise_damping(double amplitude_prob,
+                                                     double phase_prob,
+                                                     double dissipation_state);
+
+/*
+ Free a `TianyanGateNoiseC` handle. Passing `NULL` is safe and does nothing.
+ */
+void tianyan_gate_noise_free(struct TianyanGateNoiseC *noise);
+
+/*
+ Create a `2^n × 2^n` readout confusion-matrix noise channel (`noise_type = "readout"`).
+
+ - `matrix`: row-major flat array of `dim * dim` probabilities (each in `[0.0, 1.0]`,
+   at most 3 decimal places, every row summing to `1.0` both in decimal and strict IEEE-754).
+ - `dim`: matrix dimension; must be a power of two >= 2 (`2`, `4`, `8`, ...).
+
+ Returns `NULL` on error; call `tianyan_last_error()` for details.
+ The caller must free the returned handle with `tianyan_readout_noise_free()`.
+ */
+struct TianyanReadoutNoiseC *tianyan_readout_noise_from_matrix(const double *matrix, uintptr_t dim);
+
+/*
+ Create a single-qubit (`2 × 2`) readout noise channel from asymmetric error rates.
+
+ - `p_0_given_1`: `P(0 | 1)` in `[0.0, 1.0]` (at most 3 decimal places).
+ - `p_1_given_0`: `P(1 | 0)` in `[0.0, 1.0]` (at most 3 decimal places).
+
+ Produces matrix `[[1 - p_1_given_0, p_1_given_0], [p_0_given_1, 1 - p_0_given_1]]`.
+ Returns `NULL` on error; call `tianyan_last_error()` for details.
+ The caller must free the returned handle with `tianyan_readout_noise_free()`.
+ */
+struct TianyanReadoutNoiseC *tianyan_readout_noise_single_qubit(double p_0_given_1,
+                                                                double p_1_given_0);
+
+/*
+ Return the number of qubits covered by a `TianyanReadoutNoiseC` (`0` if `NULL`).
+ */
+uintptr_t tianyan_readout_noise_num_qubits(const struct TianyanReadoutNoiseC *noise);
+
+/*
+ Free a `TianyanReadoutNoiseC` handle. Passing `NULL` is safe and does nothing.
+ */
+void tianyan_readout_noise_free(struct TianyanReadoutNoiseC *noise);
+
+/*
+ Create an empty `TianyanNoiseModelC` for `tianyan_swn` submissions.
+
+ The caller must free the returned handle with `tianyan_noise_model_free()`.
+ */
+struct TianyanNoiseModelC *tianyan_noise_model_new(void);
+
+/*
+ Free a `TianyanNoiseModelC` handle. Passing `NULL` is safe and does nothing.
+ */
+void tianyan_noise_model_free(struct TianyanNoiseModelC *model);
+
+/*
+ Return the number of noise rules configured in `model` (`0` if `NULL`).
+ */
+uintptr_t tianyan_noise_model_len(const struct TianyanNoiseModelC *model);
+
+/*
+ Return `true` if `model` has no rules configured (or is `NULL`).
+ */
+bool tianyan_noise_model_is_empty(const struct TianyanNoiseModelC *model);
+
+/*
+ Add a gate noise rule targeting specific gates and qubits (`add_type = 0`).
+
+ `noise` is borrowed (cloned internally); the caller retains ownership of `noise`.
+ Returns `true` on success, `false` on error (call `tianyan_last_error()`).
+ */
+bool tianyan_noise_model_add_gate_noise(struct TianyanNoiseModelC *model,
+                                        const struct TianyanGateNoiseC *noise,
+                                        const char *const *gates,
+                                        uintptr_t n_gates,
+                                        const uint32_t *qubits,
+                                        uintptr_t n_qubits);
+
+/*
+ Add a gate noise rule targeting specific gates on all qubits (`add_type = 1`).
+
+ `noise` is borrowed (cloned internally); the caller retains ownership of `noise`.
+ Returns `true` on success, `false` on error (call `tianyan_last_error()`).
+ */
+bool tianyan_noise_model_add_all_qubit_gate_noise(struct TianyanNoiseModelC *model,
+                                                  const struct TianyanGateNoiseC *noise,
+                                                  const char *const *gates,
+                                                  uintptr_t n_gates);
+
+/*
+ Add a readout noise rule targeting specific qubits (`add_type = 2`).
+
+ `noise` is borrowed (cloned internally); the caller retains ownership of `noise`.
+ `n_qubits` must equal `tianyan_readout_noise_num_qubits(noise)`.
+ Returns `true` on success, `false` on error (call `tianyan_last_error()`).
+ */
+bool tianyan_noise_model_add_readout_noise(struct TianyanNoiseModelC *model,
+                                           const struct TianyanReadoutNoiseC *noise,
+                                           const uint32_t *qubits,
+                                           uintptr_t n_qubits);
+
+/*
+ Serialise `model` to the exact `{"noise":[...],"nm":[...]}` JSON wire payload.
+
+ The returned string is heap-allocated and **must** be freed with
+ `tianyan_string_free()`. Returns `NULL` on error (e.g. `NULL` or empty model);
+ call `tianyan_last_error()` for details.
+ */
+char *tianyan_noise_model_to_json(const struct TianyanNoiseModelC *model);
 
 /*
  Authenticate with the Tianyan platform using an API key.
@@ -299,6 +560,35 @@ struct TianyanTaskC *tianyan_platform_submit(const struct TianyanPlatformC *plat
                                              uintptr_t n_circuits,
                                              uintptr_t shots,
                                              const char *device_name);
+
+/*
+ Submit circuits directly with explicit submission options, without a device lookup.
+
+ Pass `NULL` for `options` to use default options (`Auto` calibration, no noise).
+ Returns a heap-allocated `TianyanTaskC` on success, `NULL` on error.
+ The caller must free the returned pointer with `tianyan_task_free()`.
+ */
+struct TianyanTaskC *tianyan_platform_submit_with_options(const struct TianyanPlatformC *platform,
+                                                          const char *const *circuits,
+                                                          uintptr_t n_circuits,
+                                                          uintptr_t shots,
+                                                          const char *device_name,
+                                                          const struct TianyanSubmitOptionsC *options);
+
+/*
+ Submit circuits directly with a `TianyanNoiseModelC` (for `tianyan_swn`),
+ without a device lookup.
+
+ `noise` is borrowed (cloned internally) and must not be `NULL`.
+ Returns a heap-allocated `TianyanTaskC` on success, `NULL` on error.
+ The caller must free the returned pointer with `tianyan_task_free()`.
+ */
+struct TianyanTaskC *tianyan_platform_submit_with_noise(const struct TianyanPlatformC *platform,
+                                                        const char *const *circuits,
+                                                        uintptr_t n_circuits,
+                                                        uintptr_t shots,
+                                                        const char *device_name,
+                                                        const struct TianyanNoiseModelC *noise);
 
 /*
  Return the name of the backend device this task was submitted to.
@@ -415,5 +705,9 @@ char *tianyan_result_counts_json(const struct TianyanResultList *list, uintptr_t
  Passing `NULL` is safe and does nothing.
  */
 void tianyan_result_list_free(struct TianyanResultList *list);
+
+#ifdef __cplusplus
+}  // extern "C"
+#endif  // __cplusplus
 
 #endif  /* CQLIB_TIANYAN_H */

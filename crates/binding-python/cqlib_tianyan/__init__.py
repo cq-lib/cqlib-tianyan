@@ -39,10 +39,13 @@ from cqlib_tianyan._cqlib_tianyan import (
     DeviceStatus,
     DeviceToll,
     DeviceType,
+    GateNoise,
+    ReadoutNoise,
     TaskHandle,
     TianyanBackend,
     TianyanConfig,
     TianyanError,
+    TianyanNoiseModel,
     TianyanPlatform,
 )
 from importlib.metadata import version as _version
@@ -54,10 +57,13 @@ __all__ = [
     "DeviceStatus",
     "DeviceToll",
     "DeviceType",
+    "GateNoise",
+    "ReadoutNoise",
     "TaskHandle",
     "TianyanBackend",
     "TianyanConfig",
     "TianyanError",
+    "TianyanNoiseModel",
     "TianyanPlatform",
     "__version__",
 ]

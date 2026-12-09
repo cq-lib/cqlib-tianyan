@@ -94,6 +94,19 @@ fn circuit_input_from_string() {
 }
 
 #[test]
+fn circuit_input_trims_trailing_newline() {
+    let qcis_from_str = CircuitInput::from("H Q0\nM Q0\n").into_qcis().unwrap();
+    assert_eq!(qcis_from_str, "H Q0\nM Q0");
+
+    let mut circuit = cqlib_core::circuit::Circuit::new(1);
+    circuit.h(cqlib_core::circuit::Qubit::new(0)).unwrap();
+    circuit.measure(cqlib_core::circuit::Qubit::new(0)).unwrap();
+    let qcis_from_circuit = CircuitInput::from(circuit).into_qcis().unwrap();
+    assert_eq!(qcis_from_circuit, "H Q0\nM Q0");
+    assert!(!qcis_from_circuit.ends_with('\n'));
+}
+
+#[test]
 fn device_status_all_known_codes() {
     // Exhaustively check that known codes 0-4 map correctly
     let codes_and_expected = [

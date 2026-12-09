@@ -29,6 +29,8 @@ Usage:
 
 from __future__ import annotations
 
+import copy
+import json
 import os
 import uuid
 
@@ -40,10 +42,13 @@ from cqlib_tianyan import (
     DeviceStatus,
     DeviceToll,
     DeviceType,
+    GateNoise,
+    ReadoutNoise,
     TaskHandle,
     TianyanBackend,
     TianyanConfig,
     TianyanError,
+    TianyanNoiseModel,
     TianyanPlatform,
 )
 
@@ -125,9 +130,10 @@ def available_backend(
         pytest.skip("No backends available on the platform")
 
     for backend in backends:
-        if backend.is_available() and backend.device_type.value in (
-            "superconducting",
-            "simulator",
+        if (
+            backend.is_available()
+            and backend.device_type.value in ("superconducting", "simulator")
+            and backend.name != "tianyan_swn"
         ):
             return backend
 
@@ -671,6 +677,356 @@ class TestEdgeCases:
             pass
 
 
+class TestGateNoise:
+    """Offline tests for GateNoise channels."""
+
+    def test_all_gate_noise_factories(self) -> None:
+        """All 6 gate noise factories construct valid channels with expected noise_type."""
+        bf = GateNoise.bit_flip(0.1)
+        pf = GateNoise.phase_flip(0.025)
+        pbf = GateNoise.phase_bit_flip(0.05)
+        dp1 = GateNoise.depolarizing(0.2)
+        dp2 = GateNoise.depolarizing(0.2, num_qubits=2)
+        pauli1 = GateNoise.pauli([("X", 0.3), ("I", 0.7)])
+        pauli2 = GateNoise.pauli([("xx", 0.4), ("ii", 0.6)], num_qubits=2)
+        damp = GateNoise.damping(0.3, 0.4)
+        damp_diss = GateNoise.damping(0.3, 0.4, dissipation_state=0.5)
+
+        assert bf.noise_type == "bitflip"
+        assert pf.noise_type == "phaseflip"
+        assert pbf.noise_type == "phasebitflip"
+        assert dp1.noise_type == "depolarizing"
+        assert dp2.noise_type == "depolarizing"
+        assert pauli1.noise_type == "pauli"
+        assert pauli2.noise_type == "pauli"
+        assert damp.noise_type == "damping"
+        assert damp_diss.noise_type == "damping"
+
+        assert bf == GateNoise.bit_flip(0.1)
+        assert bf != pf
+        assert dp1 != dp2
+        assert copy.copy(bf) == bf
+        assert copy.deepcopy(pauli1) == pauli1
+        assert "GateNoise.bit_flip(0.1)" in repr(bf)
+
+    def test_invalid_gate_noise_raises_value_error(self) -> None:
+        """Out-of-range, >3-decimal, or malformed gate noise raises ValueError."""
+        with pytest.raises(ValueError, match=r"\[0\.0, 1\.0\]"):
+            GateNoise.bit_flip(-0.1)
+        with pytest.raises(ValueError, match=r"\[0\.0, 1\.0\]"):
+            GateNoise.bit_flip(1.1)
+        with pytest.raises(ValueError, match="3 decimal"):
+            GateNoise.bit_flip(0.1234)
+        with pytest.raises(ValueError, match="3 decimal"):
+            GateNoise.bit_flip(0.1000000000004)
+        with pytest.raises(ValueError, match="3 decimal"):
+            GateNoise.bit_flip(1e-20)
+        with pytest.raises(ValueError, match="3 decimal"):
+            GateNoise.bit_flip(5e-19)
+        with pytest.raises(ValueError, match="num_qubits"):
+            GateNoise.depolarizing(0.1, num_qubits=3)
+        with pytest.raises(ValueError, match="num_qubits"):
+            GateNoise.depolarizing(0.1, num_qubits=-1)
+        with pytest.raises(ValueError, match="must not be empty"):
+            GateNoise.pauli([])
+        with pytest.raises(ValueError, match="sum to 1.0"):
+            GateNoise.pauli([("x", 0.3)])
+        with pytest.raises(ValueError, match="invalid Pauli operator"):
+            GateNoise.pauli([("xx", 1.0)], num_qubits=1)
+        with pytest.raises(ValueError, match="duplicate Pauli operator"):
+            GateNoise.pauli([("x", 0.4), ("X", 0.6)])
+        with pytest.raises(ValueError, match="3 decimal"):
+            GateNoise.damping(0.1234, 0.0, 0.0)
+        with pytest.raises(ValueError, match=r"\[0\.0, 1\.0\]"):
+            GateNoise.damping(float("nan"), 0.0, 0.0)
+        with pytest.raises(ValueError, match=r"\[0\.0, 1\.0\]"):
+            GateNoise.damping(0.0, float("inf"), 0.0)
+        with pytest.raises(TypeError):
+            GateNoise.pauli(["x"])  # type: ignore[list-item]
+
+
+class TestReadoutNoise:
+    """Offline tests for ReadoutNoise confusion matrices."""
+
+    def test_single_and_two_qubit_readout(self) -> None:
+        """ReadoutNoise supports 2^n x 2^n matrices and single_qubit helper."""
+        r1 = ReadoutNoise.single_qubit(0.1, 0.2)
+        assert r1.num_qubits == 1
+        assert r1.matrix == [[0.8, 0.2], [0.1, 0.9]]
+        assert r1 == ReadoutNoise([[0.8, 0.2], [0.1, 0.9]])
+        assert r1 == ReadoutNoise.from_matrix([[0.8, 0.2], [0.1, 0.9]])
+        assert copy.copy(r1) == r1
+        assert copy.deepcopy(r1) == r1
+        assert "ReadoutNoise" in repr(r1)
+
+        mat2 = [
+            [0.5, 0.25, 0.125, 0.125],
+            [0.125, 0.5, 0.25, 0.125],
+            [0.125, 0.125, 0.5, 0.25],
+            [0.25, 0.125, 0.125, 0.5],
+        ]
+        r2 = ReadoutNoise(mat2)
+        assert r2.num_qubits == 2
+        assert r2.matrix == mat2
+
+        # 3-qubit 8x8 identity confusion matrix
+        mat3 = [[1.0 if i == j else 0.0 for j in range(8)] for i in range(8)]
+        r3 = ReadoutNoise(mat3)
+        assert r3.num_qubits == 3
+
+    def test_invalid_readout_raises_value_error(self) -> None:
+        """Invalid dimensions, row sums, IEEE-754 drift, or >3 decimals raise ValueError."""
+        with pytest.raises(ValueError, match="2\\^n"):
+            ReadoutNoise([])
+        with pytest.raises(ValueError, match="2\\^n"):
+            ReadoutNoise([[1.0]])
+        with pytest.raises(ValueError, match="2\\^n"):
+            ReadoutNoise([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        with pytest.raises(ValueError, match="row 1 has length"):
+            ReadoutNoise([[0.5, 0.5], [1.0]])
+        with pytest.raises(ValueError, match="sum to 1.0"):
+            ReadoutNoise([[0.2, 0.7], [0.1, 0.9]])
+        with pytest.raises(ValueError, match="IEEE-754"):
+            ReadoutNoise(
+                [
+                    [0.7, 0.1, 0.1, 0.1],
+                    [0.125, 0.5, 0.25, 0.125],
+                    [0.125, 0.125, 0.5, 0.25],
+                    [0.25, 0.125, 0.125, 0.5],
+                ]
+            )
+        with pytest.raises(ValueError, match="3 decimal"):
+            ReadoutNoise([[0.8123, 0.1877], [0.1, 0.9]])
+        with pytest.raises(ValueError, match="3 decimal"):
+            ReadoutNoise.single_qubit(0.1234, 0.1)
+
+
+class TestTianyanNoiseModel:
+    """Offline tests for TianyanNoiseModel assembly and wire serialization."""
+
+    def test_empty_model(self) -> None:
+        """Empty model reports len=0, bool=False, and rejects serialization."""
+        model = TianyanNoiseModel()
+        assert model.is_empty() is True
+        assert len(model) == 0
+        assert not bool(model)
+        assert repr(model) == "TianyanNoiseModel(rules=0)"
+        with pytest.raises(ValueError):
+            model.to_dict()
+        with pytest.raises(ValueError):
+            model.to_json()
+
+    def test_full_wire_payload_and_deduplication(self) -> None:
+        """All 7 noise types and 3 rule types serialize to exact Tianyan noise + nm JSON."""
+        model = TianyanNoiseModel()
+        bf = GateNoise.bit_flip(0.1)
+        model.add_gate_noise(bf, ["H", "X"], [0, 1])
+        model.add_all_qubit_gate_noise(bf, ["cz"])
+        model.add_gate_noise(GateNoise.phase_flip(0.025), ["SDG"], [0])
+        model.add_all_qubit_gate_noise(GateNoise.phase_bit_flip(0.05), ["y"])
+        model.add_all_qubit_gate_noise(
+            GateNoise.depolarizing(0.2, num_qubits=2), ["cz"]
+        )
+        model.add_gate_noise(
+            GateNoise.pauli([("XX", 0.3), ("II", 0.7)], num_qubits=2),
+            ["CZ"],
+            [0, 1],
+        )
+        model.add_gate_noise(
+            GateNoise.damping(0.3, 0.4, dissipation_state=0.5),
+            ["rz"],
+            [0],
+        )
+        model.add_readout_noise(ReadoutNoise.single_qubit(0.1, 0.2), [0])
+
+        assert not model.is_empty()
+        assert len(model) == 8
+        assert bool(model) is True
+        assert copy.copy(model) == model
+        assert copy.deepcopy(model) == model
+
+        payload = model.to_dict()
+        assert payload == json.loads(model.to_json())
+        assert payload == {
+            "noise": [
+                {"id": 0, "noise_type": "bitflip", "data": {"prob": 0.1}},
+                {"id": 1, "noise_type": "phaseflip", "data": {"prob": 0.025}},
+                {"id": 2, "noise_type": "phasebitflip", "data": {"prob": 0.05}},
+                {
+                    "id": 3,
+                    "noise_type": "depolarizing",
+                    "data": {"prob": 0.2, "num_qubits": 2},
+                },
+                {
+                    "id": 4,
+                    "noise_type": "pauli",
+                    "data": {"num_qubits": 2, "ops": [["xx", 0.3], ["ii", 0.7]]},
+                },
+                {
+                    "id": 5,
+                    "noise_type": "damping",
+                    "data": {
+                        "amplitude_prob": 0.3,
+                        "phase_prob": 0.4,
+                        "dissipation_state": 0.5,
+                    },
+                },
+                {
+                    "id": 6,
+                    "noise_type": "readout",
+                    "data": {"prob": [[0.8, 0.2], [0.1, 0.9]]},
+                },
+            ],
+            "nm": [
+                {"noise_id": 0, "add_type": 0, "gates": ["h", "x"], "qubits": [0, 1]},
+                {"noise_id": 0, "add_type": 1, "gates": ["cz"]},
+                {"noise_id": 1, "add_type": 0, "gates": ["sd"], "qubits": [0]},
+                {"noise_id": 2, "add_type": 1, "gates": ["y"]},
+                {"noise_id": 3, "add_type": 1, "gates": ["cz"]},
+                {"noise_id": 4, "add_type": 0, "gates": ["cz"], "qubits": [0, 1]},
+                {"noise_id": 5, "add_type": 0, "gates": ["rz"], "qubits": [0]},
+                {"noise_id": 6, "add_type": 2, "qubits": [0]},
+            ],
+        }
+
+    def test_rule_validation_errors(self) -> None:
+        """Invalid gate lists, negative/duplicate qubits, or arity mismatches raise ValueError."""
+        model = TianyanNoiseModel()
+        bf = GateNoise.bit_flip(0.1)
+        dp2 = GateNoise.depolarizing(0.1, num_qubits=2)
+        ro1 = ReadoutNoise.single_qubit(0.1, 0.1)
+
+        with pytest.raises(ValueError, match="gate list must not be empty"):
+            model.add_gate_noise(bf, [], [0])
+        with pytest.raises(ValueError, match="qubit list must not be empty"):
+            model.add_gate_noise(bf, ["x"], [])
+        with pytest.raises(ValueError, match="must be in 0"):
+            model.add_gate_noise(bf, ["x"], [-1])
+        with pytest.raises(ValueError, match="must be in 0"):
+            model.add_readout_noise(ro1, [-1])
+        with pytest.raises(ValueError, match="duplicate qubit"):
+            model.add_gate_noise(bf, ["x"], [1, 1])
+        with pytest.raises(ValueError, match="must not be empty"):
+            model.add_all_qubit_gate_noise(bf, [""])
+        with pytest.raises(ValueError, match="1-qubit gate"):
+            model.add_gate_noise(dp2, ["x"], [0, 1])
+        with pytest.raises(ValueError, match="3-qubit gate"):
+            model.add_gate_noise(dp2, ["CCX"], [0, 1, 2])
+        with pytest.raises(ValueError, match="at least 2"):
+            model.add_gate_noise(dp2, ["cz"], [0])
+        with pytest.raises(ValueError, match="expects 1 qubit"):
+            model.add_readout_noise(ro1, [0, 1])
+        with pytest.raises(ValueError, match="add_type=0"):
+            dup_m = TianyanNoiseModel()
+            dup_m.add_gate_noise(bf, ["h"], [0])
+            dup_m.add_gate_noise(bf, ["x"], [1])
+        with pytest.raises(ValueError, match="add_type=1"):
+            dup_m = TianyanNoiseModel()
+            dup_m.add_all_qubit_gate_noise(bf, ["h"])
+            dup_m.add_all_qubit_gate_noise(bf, ["x"])
+        with pytest.raises(ValueError, match="add_type=2"):
+            dup_m = TianyanNoiseModel()
+            dup_m.add_readout_noise(ro1, [0])
+            dup_m.add_readout_noise(ro1, [1])
+        with pytest.raises(TypeError):
+            model.add_gate_noise("not_a_noise", ["x"], [0])  # type: ignore[arg-type]
+
+        # Pauli rotation aliases normalize identically to QCIS canonical names
+        alias_model = TianyanNoiseModel()
+        alias_model.add_all_qubit_gate_noise(
+            dp2, ["RXX", "PAULI_RXX", "PauliRYY", "rzz"]
+        )
+        assert alias_model.to_dict()["nm"][0]["gates"] == [
+            "paulirxx",
+            "pauliryy",
+            "paulirzz",
+        ]
+
+    def test_five_qubit_grover_compile_and_noise_model(self) -> None:
+        """5-qubit Grover search compiles to tianyan_swn native gates and matches noise model."""
+        import math
+
+        from cqlib import Circuit, Instruction, MCGate, StandardGate, Statevector
+        from cqlib.compile import compile as cq_compile
+        from cqlib.ir import qcis
+
+        n_qubits = 5
+        target = "10110"
+        iterations = int(math.floor(math.pi / 4 * math.sqrt(2**n_qubits)))
+        assert iterations == 4
+
+        qubits = list(range(n_qubits))
+        mcz = MCGate(n_qubits - 1, StandardGate.Z)
+
+        qc = Circuit(n_qubits)
+        for q in qubits:
+            qc.h(q)
+        for _ in range(iterations):
+            for q, bit in enumerate(reversed(target)):
+                if bit == "0":
+                    qc.x(q)
+            qc.append_mc_gate(mcz, qubits)
+            for q, bit in enumerate(reversed(target)):
+                if bit == "0":
+                    qc.x(q)
+            for q in qubits:
+                qc.h(q)
+                qc.x(q)
+            qc.append_mc_gate(mcz, qubits)
+            for q in qubits:
+                qc.x(q)
+                qc.h(q)
+
+        native_gates = [
+            Instruction.from_standard_gate(getattr(StandardGate, name))
+            for name in ["RZ", "X2P", "X2M", "Y2P", "Y2M", "XY2P", "XY2M", "CZ"]
+        ]
+        compiled_no_meas = cq_compile(qc, target_basis=native_gates)
+        probs = Statevector.from_circuit(compiled_no_meas.circuit).probabilities()
+        target_index = int(target, 2)
+        assert probs[target_index] > 0.99
+
+        for q in qubits:
+            qc.measure(q)
+        compiled = cq_compile(qc, target_basis=native_gates)
+        qcis_str = qcis.dumps(compiled.circuit)
+        assert "CZ " in qcis_str
+        assert "M Q0" in qcis_str
+
+        one_q = [g.name for g in native_gates if g.standard_gate.num_qubits == 1]
+        two_q = [g.name for g in native_gates if g.standard_gate.num_qubits == 2]
+        model = TianyanNoiseModel()
+        model.add_all_qubit_gate_noise(
+            GateNoise.depolarizing(0.002, num_qubits=1), one_q
+        )
+        model.add_all_qubit_gate_noise(
+            GateNoise.depolarizing(0.01, num_qubits=2), two_q
+        )
+        per_qubit_readout = [
+            (0.02, 0.01),
+            (0.021, 0.01),
+            (0.022, 0.01),
+            (0.023, 0.01),
+            (0.024, 0.01),
+        ]
+        for q, (p01, p10) in enumerate(per_qubit_readout):
+            model.add_readout_noise(ReadoutNoise.single_qubit(p01, p10), [q])
+
+        payload = model.to_dict()
+        assert len(payload["noise"]) == 2 + n_qubits
+        assert len(payload["nm"]) == 2 + n_qubits
+        assert payload["nm"][0]["gates"] == [
+            "rz",
+            "x2p",
+            "x2m",
+            "y2p",
+            "y2m",
+            "xy2p",
+            "xy2m",
+        ]
+        assert payload["nm"][1]["gates"] == ["cz"]
+
+
 def test_module_exports() -> None:
     """All expected types are exported from module."""
     import cqlib_tianyan as tianyan
@@ -684,6 +1040,9 @@ def test_module_exports() -> None:
     assert hasattr(tianyan, "DeviceToll")
     assert hasattr(tianyan, "DeviceType")
     assert hasattr(tianyan, "CalibrationMode")
+    assert hasattr(tianyan, "GateNoise")
+    assert hasattr(tianyan, "ReadoutNoise")
+    assert hasattr(tianyan, "TianyanNoiseModel")
 
 
 if __name__ == "__main__":

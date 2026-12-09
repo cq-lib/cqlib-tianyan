@@ -59,7 +59,8 @@ use crate::client::TianyanClient;
 use crate::config::TianyanConfig;
 use crate::device::{self, CircuitInput, TianyanBackend};
 use crate::error::TianyanError;
-use crate::task::{CalibrationMode, TaskHandle};
+use crate::noise::TianyanNoiseModel;
+use crate::task::{CalibrationMode, SubmitOptions, TaskHandle};
 use std::sync::Arc;
 
 /// Synchronous client for the Tianyan quantum cloud platform.
@@ -181,12 +182,42 @@ impl TianyanPlatform {
         device_name: &str,
         calibration_mode: CalibrationMode,
     ) -> Result<TaskHandle, TianyanError> {
-        TaskHandle::submit(
-            self.client.clone(),
+        self.submit_with_options(
             circuits,
             shots,
             device_name,
-            calibration_mode,
+            SubmitOptions::new().with_calibration_mode(calibration_mode),
+        )
+    }
+
+    /// Submit circuits directly with explicit [`SubmitOptions`], without a device lookup.
+    ///
+    /// Device capabilities and [`TianyanNoiseModel`] compatibility are validated
+    /// before any HTTP requests are issued.
+    pub fn submit_with_options(
+        &self,
+        circuits: Vec<CircuitInput>,
+        shots: usize,
+        device_name: &str,
+        options: SubmitOptions,
+    ) -> Result<TaskHandle, TianyanError> {
+        TaskHandle::submit(self.client.clone(), circuits, shots, device_name, options)
+    }
+
+    /// Submit circuits directly with a [`TianyanNoiseModel`] (for `tianyan_swn`),
+    /// without a device lookup.
+    pub fn submit_with_noise(
+        &self,
+        circuits: Vec<CircuitInput>,
+        shots: usize,
+        device_name: &str,
+        noise: TianyanNoiseModel,
+    ) -> Result<TaskHandle, TianyanError> {
+        self.submit_with_options(
+            circuits,
+            shots,
+            device_name,
+            SubmitOptions::new().with_noise(noise),
         )
     }
 }

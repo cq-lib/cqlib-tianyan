@@ -26,7 +26,8 @@ use cqlib_tianyan::device::{DeviceStatus, DeviceToll, DeviceType, TianyanBackend
 use cqlib_tianyan::task::CalibrationMode;
 use std::os::raw::{c_char, c_int};
 
-use crate::error::{clear_last_error, set_last_error};
+use crate::error::{clear_last_error, set_last_error, str_to_cstring};
+use crate::noise::{TianyanNoiseModelC, TianyanSubmitOptionsC, submit_options_from_c};
 use crate::platform::collect_circuits;
 use crate::task::TianyanTaskC;
 
@@ -178,6 +179,71 @@ pub extern "C" fn tianyan_backend_num_qubits(
     }
 }
 
+/// Fetch the native gate names supported by this backend from the platform catalog.
+///
+/// Works for any backend present in the platform gate catalog — including
+/// superconducting devices and simulators such as `tianyan_swn`.
+///
+/// Writes the number of gates to `*out_len` and returns a heap-allocated array
+/// of null-terminated gate name strings (e.g. `"RZ"`, `"X2P"`, `"CZ"`).
+/// Free the returned array and strings with `tianyan_backend_native_gates_free(gates, len)`.
+///
+/// Returns `NULL` on error; call `tianyan_last_error()` for details.
+#[unsafe(no_mangle)]
+pub extern "C" fn tianyan_backend_native_gates(
+    backend: *const TianyanBackendC,
+    out_len: *mut usize,
+) -> *mut *mut c_char {
+    clear_last_error();
+    if backend.is_null() {
+        set_last_error("backend must not be NULL");
+        return std::ptr::null_mut();
+    }
+    if out_len.is_null() {
+        set_last_error("out_len must not be NULL");
+        return std::ptr::null_mut();
+    }
+
+    let b = unsafe { &*backend };
+    match b.0.native_gates() {
+        Ok(gates) => {
+            let ptrs: Box<[*mut c_char]> = gates
+                .iter()
+                .map(|inst| str_to_cstring(&inst.to_string()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            let len = ptrs.len();
+            unsafe {
+                *out_len = len;
+            }
+            Box::into_raw(ptrs) as *mut *mut c_char
+        }
+        Err(e) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Free an array of gate name strings returned by `tianyan_backend_native_gates()`.
+///
+/// Passing `NULL` or `len == 0` is safe and does nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn tianyan_backend_native_gates_free(gates: *mut *mut c_char, len: usize) {
+    if gates.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: `gates` was allocated via `Box<[*mut c_char]>::into_raw` with length `len`.
+    unsafe {
+        let slice = Box::from_raw(std::ptr::slice_from_raw_parts_mut(gates, len));
+        for &ptr in slice.iter() {
+            if !ptr.is_null() {
+                drop(std::ffi::CString::from_raw(ptr));
+            }
+        }
+    }
+}
+
 /// Free a `TianyanBackend` returned by any API function.
 ///
 /// Passing `NULL` is safe and does nothing.
@@ -210,7 +276,7 @@ pub extern "C" fn tianyan_backend_list_free(backends: *mut *mut TianyanBackendC,
     }
 }
 
-fn parse_calibration_mode(mode: c_int) -> Result<CalibrationMode, String> {
+pub(crate) fn parse_calibration_mode(mode: c_int) -> Result<CalibrationMode, String> {
     match mode {
         0 => Ok(CalibrationMode::Auto),
         1 => Ok(CalibrationMode::Enabled),
@@ -322,6 +388,89 @@ pub extern "C" fn tianyan_backend_run_with_mode(
     };
     let b = unsafe { &*backend };
     match b.0.run_with_mode(circuit_inputs, shots, cal_mode) {
+        Ok(t) => Box::into_raw(Box::new(TianyanTaskC(t))),
+        Err(e) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Submit circuits on this backend with explicit submission options
+/// (calibration mode and optional `TianyanNoiseModelC`).
+///
+/// Pass `NULL` for `options` to use default options (`Auto` calibration, no noise).
+/// Returns a heap-allocated `TianyanTaskC` on success, `NULL` on error.
+/// The caller must free the returned pointer with `tianyan_task_free()`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tianyan_backend_run_with_options(
+    backend: *const TianyanBackendC,
+    circuits: *const *const c_char,
+    n_circuits: usize,
+    shots: usize,
+    options: *const TianyanSubmitOptionsC,
+) -> *mut TianyanTaskC {
+    clear_last_error();
+    if backend.is_null() {
+        set_last_error("backend must not be NULL");
+        return std::ptr::null_mut();
+    }
+    let opts = match submit_options_from_c(options) {
+        Ok(o) => o,
+        Err(e) => {
+            set_last_error(e);
+            return std::ptr::null_mut();
+        }
+    };
+    let circuit_inputs = match collect_circuits(circuits, n_circuits) {
+        Ok(v) => v,
+        Err(e) => {
+            set_last_error(e);
+            return std::ptr::null_mut();
+        }
+    };
+    let b = unsafe { &*backend };
+    match b.0.run_with_options(circuit_inputs, shots, opts) {
+        Ok(t) => Box::into_raw(Box::new(TianyanTaskC(t))),
+        Err(e) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Submit circuits on this backend with a `TianyanNoiseModelC` (for `tianyan_swn`).
+///
+/// `noise` is borrowed (cloned internally) and must not be `NULL`.
+/// Returns a heap-allocated `TianyanTaskC` on success, `NULL` on error.
+/// The caller must free the returned pointer with `tianyan_task_free()`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tianyan_backend_run_with_noise(
+    backend: *const TianyanBackendC,
+    circuits: *const *const c_char,
+    n_circuits: usize,
+    shots: usize,
+    noise: *const TianyanNoiseModelC,
+) -> *mut TianyanTaskC {
+    clear_last_error();
+    if backend.is_null() {
+        set_last_error("backend must not be NULL");
+        return std::ptr::null_mut();
+    }
+    if noise.is_null() {
+        set_last_error("noise must not be NULL");
+        return std::ptr::null_mut();
+    }
+    let circuit_inputs = match collect_circuits(circuits, n_circuits) {
+        Ok(v) => v,
+        Err(e) => {
+            set_last_error(e);
+            return std::ptr::null_mut();
+        }
+    };
+    let b = unsafe { &*backend };
+    let n = unsafe { &*noise };
+    match b.0.run_with_noise(circuit_inputs, shots, n.0.clone()) {
         Ok(t) => Box::into_raw(Box::new(TianyanTaskC(t))),
         Err(e) => {
             set_last_error(e);
