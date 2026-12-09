@@ -26,8 +26,9 @@ use crate::client::TianyanClient;
 use crate::config::DEVICE_LIST_PATH;
 use crate::device_config::{self, ReadoutCalibrationData};
 use crate::error::TianyanError;
-use crate::task::{CalibrationMode, TaskHandle};
-use cqlib_core::circuit::Circuit;
+use crate::noise::TianyanNoiseModel;
+use crate::task::{CalibrationMode, SubmitOptions, TaskHandle};
+use cqlib_core::circuit::{Circuit, Instruction};
 use cqlib_core::device::Device;
 use cqlib_core::ir::qcis::dumps;
 use serde::Deserialize;
@@ -49,13 +50,18 @@ pub enum CircuitInput {
 
 impl CircuitInput {
     /// Convert the variant into a QCIS string, returning an error if conversion fails.
+    ///
+    /// Leading and trailing whitespace (including the trailing newline emitted by
+    /// `cqlib_core::ir::qcis::dumps`) is stripped because Tianyan simulators such
+    /// as `tianyan_swn` fail at execution time on trailing blank lines.
     pub fn into_qcis(self) -> Result<String, TianyanError> {
-        match self {
-            CircuitInput::Qcis(s) => Ok(s),
+        let qcis = match self {
+            CircuitInput::Qcis(s) => s,
             CircuitInput::Circuit(c) => {
-                dumps(&c).map_err(|e| TianyanError::CircuitConversion(e.to_string()))
+                dumps(&c).map_err(|e| TianyanError::CircuitConversion(e.to_string()))?
             }
-        }
+        };
+        Ok(qcis.trim().to_string())
     }
 }
 
@@ -308,6 +314,18 @@ impl TianyanBackend {
         Ok(f(&device))
     }
 
+    /// Fetch the native gate set supported by this backend from the platform catalog.
+    ///
+    /// Unlike [`with_device`](Self::with_device) and [`num_qubits`](Self::num_qubits),
+    /// this does not require hardware calibration configuration and works for any
+    /// backend present in the platform gate catalog — including superconducting
+    /// devices and simulators such as `tianyan_swn`.
+    ///
+    /// The platform gate catalog is fetched once per client and cached.
+    pub fn native_gates(&self) -> Result<Vec<Instruction>, TianyanError> {
+        self.client.native_gates_for(&self.name)
+    }
+
     /// Return the total number of physical qubits in the backend configuration.
     ///
     /// This method downloads the backend configuration on first use and reuses the
@@ -368,13 +386,38 @@ impl TianyanBackend {
         shots: usize,
         calibration_mode: CalibrationMode,
     ) -> Result<TaskHandle, TianyanError> {
-        TaskHandle::submit(
-            self.client.clone(),
+        self.run_with_options(
             circuits,
             shots,
-            &self.name,
-            calibration_mode,
+            SubmitOptions::new().with_calibration_mode(calibration_mode),
         )
+    }
+
+    /// Submit one or more circuits with full [`SubmitOptions`] (calibration mode
+    /// and optional [`TianyanNoiseModel`]).
+    ///
+    /// A [`TianyanNoiseModel`] is required when submitting to `tianyan_swn` and
+    /// rejected before any HTTP request on all other backends.
+    pub fn run_with_options(
+        &self,
+        circuits: Vec<CircuitInput>,
+        shots: usize,
+        options: SubmitOptions,
+    ) -> Result<TaskHandle, TianyanError> {
+        TaskHandle::submit(self.client.clone(), circuits, shots, &self.name, options)
+    }
+
+    /// Submit one or more circuits with a [`TianyanNoiseModel`] (for `tianyan_swn`).
+    ///
+    /// Convenience shortcut for
+    /// `backend.run_with_options(circuits, shots, SubmitOptions::new().with_noise(noise))`.
+    pub fn run_with_noise(
+        &self,
+        circuits: Vec<CircuitInput>,
+        shots: usize,
+        noise: TianyanNoiseModel,
+    ) -> Result<TaskHandle, TianyanError> {
+        self.run_with_options(circuits, shots, SubmitOptions::new().with_noise(noise))
     }
 
     /// Like [`run`](Self::run) but always returns **raw** (uncalibrated) counts.

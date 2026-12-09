@@ -35,11 +35,12 @@
 //! ```
 
 use crate::error::IntoPyResult;
+use crate::noise::PyTianyanNoiseModel;
 use crate::task::PyTaskHandle;
 use cqlib_core::circuit::Instruction;
 use cqlib_core::device::Device;
 use cqlib_tianyan::device::{DeviceStatus, DeviceToll, DeviceType, TianyanBackend};
-use cqlib_tianyan::task::CalibrationMode;
+use cqlib_tianyan::task::{CalibrationMode, SubmitOptions};
 use pyo3::prelude::*;
 use rustworkx_core::petgraph::visit::{EdgeRef, IntoEdgeReferences};
 
@@ -393,12 +394,21 @@ impl PyTianyanBackend {
     ///   `"enabled"`, or `"disabled"`. Accepts a string or `CalibrationMode` object.
     ///   `"enabled"` rejects non-superconducting devices before submission;
     ///   missing calibration data raises an error when retrieving results.
+    /// * `noise` - Keyword-only optional `TianyanNoiseModel`. Required when
+    ///   submitting to `tianyan_swn`; rejected on all other backends before
+    ///   any network request.
     ///
     /// # Returns
     /// A `TaskHandle` that can be used to poll for results.
     #[pyo3(
-        signature = (circuits, shots, *, calibration_mode = CalibrationModeInput(CalibrationMode::Auto)),
-        text_signature = "($self, circuits, shots, *, calibration_mode='auto')"
+        signature = (
+            circuits,
+            shots,
+            *,
+            calibration_mode = CalibrationModeInput(CalibrationMode::Auto),
+            noise = None,
+        ),
+        text_signature = "($self, circuits, shots, *, calibration_mode='auto', noise=None)"
     )]
     fn run(
         &self,
@@ -406,11 +416,16 @@ impl PyTianyanBackend {
         circuits: Vec<String>,
         shots: usize,
         calibration_mode: CalibrationModeInput,
+        noise: Option<PyTianyanNoiseModel>,
     ) -> PyResult<PyTaskHandle> {
         let circuit_inputs: Vec<cqlib_tianyan::device::CircuitInput> =
             circuits.into_iter().map(|s| s.into()).collect();
-        self.inner
-            .run_with_mode(circuit_inputs, shots, calibration_mode.0)
+        let mut options = SubmitOptions::new().with_calibration_mode(calibration_mode.0);
+        if let Some(model) = noise {
+            options = options.with_noise(model.inner);
+        }
+        let backend = self.inner.clone();
+        py.detach(|| backend.run_with_options(circuit_inputs, shots, options))
             .map_py_err(py)
             .map(PyTaskHandle::from)
     }
@@ -433,6 +448,7 @@ impl PyTianyanBackend {
             circuits,
             shots,
             CalibrationModeInput(CalibrationMode::Disabled),
+            None,
         )
     }
 
@@ -463,7 +479,23 @@ impl PyTianyanBackend {
             circuits,
             shots,
             mode.unwrap_or(CalibrationModeInput(CalibrationMode::Auto)),
+            None,
         )
+    }
+
+    /// Fetch the native gate set supported by this backend from the platform catalog.
+    ///
+    /// Unlike `device_config()` and `num_qubits()`, this does not require hardware
+    /// calibration configuration and works for any backend present in the platform
+    /// gate catalog — including superconducting devices and simulators such as
+    /// `tianyan_swn`.
+    ///
+    /// Returns a list of `cqlib.circuit.Instruction` objects suitable for passing
+    /// directly to `cqlib.compile.compile(circuit, target_basis=...)`.
+    fn native_gates(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+        let backend = self.inner.clone();
+        let gates = py.detach(|| backend.native_gates()).map_py_err(py)?;
+        instructions_to_py(py, &gates)
     }
 
     /// Download the device calibration configuration (superconducting backends only).
@@ -488,6 +520,29 @@ impl PyTianyanBackend {
     }
 }
 
+/// Convert a slice of [`cqlib_core::circuit::Instruction`] values into Python
+/// `cqlib.circuit.Instruction` objects.
+fn instructions_to_py(py: Python<'_>, instructions: &[Instruction]) -> PyResult<Vec<Py<PyAny>>> {
+    let cqlib_circuit = py.import("cqlib.circuit")?;
+    let instruction_class = cqlib_circuit.getattr("Instruction")?;
+    let standard_gate_class = cqlib_circuit.getattr("StandardGate")?;
+
+    instructions
+        .iter()
+        .map(|instruction| match instruction {
+            Instruction::Standard(gate) => {
+                let py_gate = standard_gate_class.getattr(gate.to_string())?;
+                Ok(instruction_class
+                    .call_method1("from_standard_gate", (py_gate,))?
+                    .unbind())
+            }
+            other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "cannot convert non-standard native gate to Python: {other}"
+            ))),
+        })
+        .collect()
+}
+
 /// Convert a [`cqlib_core::device::Device`] into a Python `cqlib.device.Device` object.
 ///
 /// This calls back into the installed `cqlib` Python package so users receive
@@ -495,11 +550,8 @@ impl PyTianyanBackend {
 /// `cqlib` ecosystem.
 pub(crate) fn device_to_py(py: Python<'_>, device: &Device) -> PyResult<Py<PyAny>> {
     let cqlib_device = py.import("cqlib.device")?;
-    let cqlib_circuit = py.import("cqlib.circuit")?;
     let device_class = cqlib_device.getattr("Device")?;
     let topology_class = cqlib_device.getattr("Topology")?;
-    let instruction_class = cqlib_circuit.getattr("Instruction")?;
-    let standard_gate_class = cqlib_circuit.getattr("StandardGate")?;
 
     // Build qubit index list
     let qubit_indices: Vec<u32> = device.qubits().map(|q| q.id()).collect();
@@ -540,19 +592,7 @@ pub(crate) fn device_to_py(py: Python<'_>, device: &Device) -> PyResult<Py<PyAny
     let py_topology = topology_class.call1((qubit_indices.clone(), edges))?;
     let py_device = device_class.call1((device.name(), qubit_indices, py_topology))?;
 
-    let native_gates = device
-        .native_gates()
-        .iter()
-        .map(|instruction| match instruction {
-            Instruction::Standard(gate) => {
-                let py_gate = standard_gate_class.getattr(gate.to_string())?;
-                instruction_class.call_method1("from_standard_gate", (py_gate,))
-            }
-            other => Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "cannot convert non-standard native gate to Python: {other}"
-            ))),
-        })
-        .collect::<PyResult<Vec<_>>>()?;
+    let native_gates = instructions_to_py(py, device.native_gates())?;
     py_device.setattr("native_gates", native_gates)?;
 
     Ok(py_device.into())

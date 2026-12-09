@@ -9,6 +9,7 @@ This package provides synchronous Python access to the Tianyan quantum computing
 - Authenticate with API keys
 - Discover available quantum backends
 - Submit quantum circuits (QCIS format)
+- Run noisy simulations on `tianyan_swn` with structured `TianyanNoiseModel` definitions
 - Retrieve execution results with readout error mitigation
 
 All blocking operations release the GIL, making the library safe for use in multi-threaded Python applications.
@@ -113,6 +114,7 @@ backend.display_name   # Human-readable name
 backend.device_type    # DeviceType enum
 backend.status         # DeviceStatus enum
 backend.toll           # DeviceToll enum (free/paid)
+backend.native_gates() # List[cqlib.circuit.Instruction] from platform gate catalog
 if backend.device_type == "superconducting":
     backend.num_qubits()  # Physical qubit count (loads config on first use)
 
@@ -136,10 +138,47 @@ if backend.is_available() and backend.device_type.value in ("superconducting", "
         device = backend.device_config()  # Returns cqlib.device.Device
 ```
 
-`run(circuits, shots, *, calibration_mode="auto")` accepts a string or a
-`CalibrationMode` object. `platform.submit()` accepts the same keyword-only
-option. Each call submits a new task. `run_raw()` and `run_with_mode()` remain
-deprecated aliases and emit `DeprecationWarning`.
+`run(circuits, shots, *, calibration_mode="auto", noise=None)` accepts a string or a
+`CalibrationMode` object, plus an optional `TianyanNoiseModel` (required for
+`tianyan_swn`, rejected on other backends). `platform.submit()` accepts the same
+keyword-only options. Each call submits a new task. `run_raw()` and `run_with_mode()`
+remain deprecated aliases and emit `DeprecationWarning`.
+
+#### Noisy Simulation (`GateNoise`, `ReadoutNoise`, `TianyanNoiseModel`)
+
+Use `TianyanNoiseModel` to submit density-matrix noisy simulations to `tianyan_swn`:
+
+```python
+from cqlib import Circuit
+from cqlib.compile import compile as cq_compile
+from cqlib.ir import qcis
+from cqlib_tianyan import GateNoise, ReadoutNoise, TianyanNoiseModel
+
+backend = platform.get_backend("tianyan_swn")
+native_gates = backend.native_gates()
+
+qc = Circuit(2)
+qc.h(0)
+qc.cx(0, 1)
+qc.measure(0)
+qc.measure(1)
+qcis_str = qcis.dumps(cq_compile(qc, target_basis=native_gates).circuit)
+
+one_q = [g.name for g in native_gates if g.standard_gate.num_qubits == 1]
+two_q = [g.name for g in native_gates if g.standard_gate.num_qubits == 2]
+model = TianyanNoiseModel()
+model.add_all_qubit_gate_noise(GateNoise.depolarizing(0.002, num_qubits=1), one_q)
+model.add_all_qubit_gate_noise(GateNoise.depolarizing(0.01, num_qubits=2), two_q)
+model.add_readout_noise(ReadoutNoise.single_qubit(0.02, 0.01), [0])
+
+task = backend.run([qcis_str], shots=1000, noise=model)
+results = task.wait(timeout=120.0)
+```
+
+Supported channels: `GateNoise.bit_flip`, `phase_flip`, `phase_bit_flip`,
+`depolarizing`, `pauli`, `damping`, and `ReadoutNoise.from_matrix` / `single_qubit`.
+Invalid parameters raise `ValueError`. See [docs/python.en.md](../../docs/python.en.md)
+for the complete reference.
 
 #### `TaskHandle`
 
@@ -203,17 +242,18 @@ Read `backend.device_type.value`, or compare directly with a string, such as
 
 ## Exception Handling
 
+Tianyan platform errors raise `TianyanError`, a subclass of `RuntimeError`.
+Invalid noise parameters and rules raise `ValueError`.
+
 ```python
-from cqlib_tianyan import TianyanError
+from cqlib_tianyan import TianyanError, TianyanPlatform
 
 try:
     platform = TianyanPlatform.login("invalid_key")
-except Exception as e:
+except TianyanError as e:
     # Handle authentication failure
     print(f"Login failed: {e}")
 ```
-
-**Note:** In abi3 mode, `TianyanError` cannot be caught by type. Catch `Exception` instead.
 
 ## Testing
 
@@ -284,6 +324,7 @@ crates/binding-python/
 │   ├── config.rs       # TianyanConfig bindings
 │   ├── platform.rs     # TianyanPlatform bindings
 │   ├── backend.rs      # TianyanBackend bindings
+│   ├── noise.rs        # GateNoise, ReadoutNoise, TianyanNoiseModel bindings
 │   └── task.rs         # TaskHandle bindings
 ├── cqlib_tianyan/
 │   ├── __init__.py     # Python package entry
@@ -294,14 +335,9 @@ crates/binding-python/
     └── test_cqlib_tianyan.py  # Test suite
 ```
 
-### Known Limitations
+### GIL Release
 
-1. **ABI3 Mode**: Due to `abi3-py311` feature:
-   - `TianyanError` cannot inherit from `RuntimeError`
-   - `TianyanError` cannot be instantiated directly in Python
-   - Exception catching must use `except Exception:` instead of `except TianyanError:`
-
-2. **GIL Release**: Long-running operations (`wait()`, `wait_raw()`) release the GIL to allow other Python threads to run.
+`wait()` and `wait_raw()` release the GIL to allow other Python threads to run.
 
 ## Dependencies
 

@@ -24,14 +24,41 @@
 
 use cqlib_tianyan::device::{DeviceStatus, DeviceToll, DeviceType, TianyanBackend};
 use cqlib_tianyan::task::CalibrationMode;
+use std::ffi::CString;
 use std::os::raw::{c_char, c_int};
 
-use crate::error::{clear_last_error, set_last_error};
+use crate::error::{
+    clear_last_error, free_boxed_raw_slice, set_last_error, str_to_cstring_checked,
+    vec_into_boxed_raw,
+};
+use crate::noise::{TianyanNoiseModelC, TianyanSubmitOptionsC, submit_options_from_c};
 use crate::platform::collect_circuits;
 use crate::task::TianyanTaskC;
 
 /// Opaque wrapper around [`TianyanBackend`] for C callers.
-pub struct TianyanBackendC(pub(crate) TianyanBackend);
+pub struct TianyanBackendC {
+    pub(crate) inner: TianyanBackend,
+    /// Pre-built NUL-terminated machine code returned by `tianyan_backend_name()`.
+    name: CString,
+    /// Pre-built NUL-terminated display name returned by `tianyan_backend_display_name()`.
+    display_name: CString,
+}
+
+impl TianyanBackendC {
+    pub(crate) fn try_new(inner: TianyanBackend) -> Result<Self, String> {
+        let name = str_to_cstring_checked(&inner.name, "backend name")?;
+        // `display_name` is non-identifying UI metadata; if it contains an interior
+        // NUL byte, fall back to the validated machine code so one malformed display
+        // name cannot break discovery of healthy backends in `list_backends()`.
+        let display_name =
+            CString::new(inner.display_name.as_str()).unwrap_or_else(|_| name.clone());
+        Ok(Self {
+            inner,
+            name,
+            display_name,
+        })
+    }
+}
 
 /// Return the machine-code identifier of the backend (e.g. `"tianyan-287"`).
 ///
@@ -42,10 +69,9 @@ pub extern "C" fn tianyan_backend_name(backend: *const TianyanBackendC) -> *cons
     if backend.is_null() {
         return std::ptr::null();
     }
-    // SAFETY: created by this crate; name is a Rust String stored inside the struct.
+    // SAFETY: created by this crate; `name` is a cached NUL-terminated CString.
     let b = unsafe { &*backend };
-    // Return a pointer into the Rust String — valid as long as `backend` is alive.
-    b.0.name.as_ptr() as *const c_char
+    b.name.as_ptr()
 }
 
 /// Return the user-friendly display name of the backend.
@@ -57,8 +83,9 @@ pub extern "C" fn tianyan_backend_display_name(backend: *const TianyanBackendC) 
     if backend.is_null() {
         return std::ptr::null();
     }
+    // SAFETY: created by this crate; `display_name` is a cached NUL-terminated CString.
     let b = unsafe { &*backend };
-    b.0.display_name.as_ptr() as *const c_char
+    b.display_name.as_ptr()
 }
 
 /// Return the backend technology, classified locally from its machine code.
@@ -76,7 +103,7 @@ pub extern "C" fn tianyan_backend_device_type(backend: *const TianyanBackendC) -
         return -1;
     }
     let b = unsafe { &*backend };
-    match b.0.device_type {
+    match b.inner.device_type {
         DeviceType::Superconducting => 0,
         DeviceType::Photonic => 1,
         DeviceType::IonTrap => 2,
@@ -100,7 +127,7 @@ pub extern "C" fn tianyan_backend_status(backend: *const TianyanBackendC) -> c_i
         return -1;
     }
     let b = unsafe { &*backend };
-    match b.0.status {
+    match b.inner.status {
         DeviceStatus::Running => 0,
         DeviceStatus::Calibration => 1,
         DeviceStatus::UnderMaintenance => 2,
@@ -123,7 +150,7 @@ pub extern "C" fn tianyan_backend_toll(backend: *const TianyanBackendC) -> c_int
         return -1;
     }
     let b = unsafe { &*backend };
-    match b.0.toll {
+    match b.inner.toll {
         DeviceToll::Free => 1,
         DeviceToll::Paid => 2,
         DeviceToll::Unknown(_) => -1,
@@ -137,7 +164,7 @@ pub extern "C" fn tianyan_backend_is_available(backend: *const TianyanBackendC) 
         return false;
     }
     let b = unsafe { &*backend };
-    b.0.is_available()
+    b.inner.is_available()
 }
 
 /// Write the total number of physical qubits in the backend configuration to `out_num_qubits`.
@@ -164,7 +191,7 @@ pub extern "C" fn tianyan_backend_num_qubits(
     }
 
     let b = unsafe { &*backend };
-    match b.0.num_qubits() {
+    match b.inner.num_qubits() {
         Ok(num_qubits) => {
             unsafe {
                 *out_num_qubits = num_qubits;
@@ -175,6 +202,74 @@ pub extern "C" fn tianyan_backend_num_qubits(
             set_last_error(e);
             false
         }
+    }
+}
+
+/// Fetch the native gate names supported by this backend from the platform catalog.
+///
+/// Works for any backend present in the platform gate catalog — including
+/// superconducting devices and simulators such as `tianyan_swn`.
+///
+/// Writes the number of gates to `*out_len` and returns a heap-allocated array
+/// of null-terminated gate name strings (e.g. `"RZ"`, `"X2P"`, `"CZ"`).
+/// Free the returned array and strings with `tianyan_backend_native_gates_free(gates, len)`.
+///
+/// Returns `NULL` on error; call `tianyan_last_error()` for details.
+#[unsafe(no_mangle)]
+pub extern "C" fn tianyan_backend_native_gates(
+    backend: *const TianyanBackendC,
+    out_len: *mut usize,
+) -> *mut *mut c_char {
+    clear_last_error();
+    if backend.is_null() {
+        set_last_error("backend must not be NULL");
+        return std::ptr::null_mut();
+    }
+    if out_len.is_null() {
+        set_last_error("out_len must not be NULL");
+        return std::ptr::null_mut();
+    }
+
+    let b = unsafe { &*backend };
+    match b.inner.native_gates() {
+        Ok(gates) => {
+            let cstrings: Result<Vec<CString>, String> = gates
+                .iter()
+                .enumerate()
+                .map(|(i, inst)| {
+                    str_to_cstring_checked(&inst.to_string(), &format!("native_gates[{i}]"))
+                })
+                .collect();
+            let cstrings = match cstrings {
+                Ok(v) => v,
+                Err(e) => {
+                    set_last_error(e);
+                    return std::ptr::null_mut();
+                }
+            };
+            let ptrs: Vec<*mut c_char> = cstrings.into_iter().map(CString::into_raw).collect();
+            // SAFETY: `out_len` was validated non-null above.
+            unsafe { vec_into_boxed_raw(ptrs, out_len) }
+        }
+        Err(e) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Free an array of gate name strings returned by `tianyan_backend_native_gates()`.
+///
+/// Passing `NULL` or `len == 0` is safe and does nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn tianyan_backend_native_gates_free(gates: *mut *mut c_char, len: usize) {
+    // SAFETY: `gates` was allocated via `vec_into_boxed_raw` with length `len`.
+    unsafe {
+        free_boxed_raw_slice(gates, len, |ptr| {
+            if !ptr.is_null() {
+                drop(CString::from_raw(ptr));
+            }
+        });
     }
 }
 
@@ -194,23 +289,17 @@ pub extern "C" fn tianyan_backend_free(backend: *mut TianyanBackendC) {
 /// Passing `NULL` for `backends` is safe and does nothing.
 #[unsafe(no_mangle)]
 pub extern "C" fn tianyan_backend_list_free(backends: *mut *mut TianyanBackendC, len: usize) {
-    if backends.is_null() || len == 0 {
-        return;
-    }
-    // SAFETY: `backends` is the array returned by `tianyan_platform_list_backends`.
+    // SAFETY: `backends` was allocated via `vec_into_boxed_raw` with length `len`.
     unsafe {
-        for i in 0..len {
-            let ptr = *backends.add(i);
+        free_boxed_raw_slice(backends, len, |ptr| {
             if !ptr.is_null() {
                 drop(Box::from_raw(ptr));
             }
-        }
-        // Reconstruct the Vec to free the array allocation.
-        drop(Vec::from_raw_parts(backends, len, len));
+        });
     }
 }
 
-fn parse_calibration_mode(mode: c_int) -> Result<CalibrationMode, String> {
+pub(crate) fn parse_calibration_mode(mode: c_int) -> Result<CalibrationMode, String> {
     match mode {
         0 => Ok(CalibrationMode::Auto),
         1 => Ok(CalibrationMode::Enabled),
@@ -250,8 +339,14 @@ pub extern "C" fn tianyan_backend_run(
         }
     };
     let b = unsafe { &*backend };
-    match b.0.run(circuit_inputs, shots) {
-        Ok(t) => Box::into_raw(Box::new(TianyanTaskC(t))),
+    match b.inner.run(circuit_inputs, shots) {
+        Ok(t) => match TianyanTaskC::try_new(t) {
+            Ok(task) => Box::into_raw(Box::new(task)),
+            Err(e) => {
+                set_last_error(e);
+                std::ptr::null_mut()
+            }
+        },
         Err(e) => {
             set_last_error(e);
             std::ptr::null_mut()
@@ -280,8 +375,14 @@ pub extern "C" fn tianyan_backend_run_raw(
         }
     };
     let b = unsafe { &*backend };
-    match b.0.run_raw(circuit_inputs, shots) {
-        Ok(t) => Box::into_raw(Box::new(TianyanTaskC(t))),
+    match b.inner.run_raw(circuit_inputs, shots) {
+        Ok(t) => match TianyanTaskC::try_new(t) {
+            Ok(task) => Box::into_raw(Box::new(task)),
+            Err(e) => {
+                set_last_error(e);
+                std::ptr::null_mut()
+            }
+        },
         Err(e) => {
             set_last_error(e);
             std::ptr::null_mut()
@@ -321,8 +422,109 @@ pub extern "C" fn tianyan_backend_run_with_mode(
         }
     };
     let b = unsafe { &*backend };
-    match b.0.run_with_mode(circuit_inputs, shots, cal_mode) {
-        Ok(t) => Box::into_raw(Box::new(TianyanTaskC(t))),
+    match b.inner.run_with_mode(circuit_inputs, shots, cal_mode) {
+        Ok(t) => match TianyanTaskC::try_new(t) {
+            Ok(task) => Box::into_raw(Box::new(task)),
+            Err(e) => {
+                set_last_error(e);
+                std::ptr::null_mut()
+            }
+        },
+        Err(e) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Submit circuits on this backend with explicit submission options
+/// (calibration mode and optional `TianyanNoiseModelC`).
+///
+/// Pass `NULL` for `options` to use default options (`Auto` calibration, no noise).
+/// Returns a heap-allocated `TianyanTaskC` on success, `NULL` on error.
+/// The caller must free the returned pointer with `tianyan_task_free()`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tianyan_backend_run_with_options(
+    backend: *const TianyanBackendC,
+    circuits: *const *const c_char,
+    n_circuits: usize,
+    shots: usize,
+    options: *const TianyanSubmitOptionsC,
+) -> *mut TianyanTaskC {
+    clear_last_error();
+    if backend.is_null() {
+        set_last_error("backend must not be NULL");
+        return std::ptr::null_mut();
+    }
+    let opts = match submit_options_from_c(options) {
+        Ok(o) => o,
+        Err(e) => {
+            set_last_error(e);
+            return std::ptr::null_mut();
+        }
+    };
+    let circuit_inputs = match collect_circuits(circuits, n_circuits) {
+        Ok(v) => v,
+        Err(e) => {
+            set_last_error(e);
+            return std::ptr::null_mut();
+        }
+    };
+    let b = unsafe { &*backend };
+    match b.inner.run_with_options(circuit_inputs, shots, opts) {
+        Ok(t) => match TianyanTaskC::try_new(t) {
+            Ok(task) => Box::into_raw(Box::new(task)),
+            Err(e) => {
+                set_last_error(e);
+                std::ptr::null_mut()
+            }
+        },
+        Err(e) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Submit circuits on this backend with a `TianyanNoiseModelC` (for `tianyan_swn`).
+///
+/// `noise` is borrowed (cloned internally) and must not be `NULL`.
+/// Returns a heap-allocated `TianyanTaskC` on success, `NULL` on error.
+/// The caller must free the returned pointer with `tianyan_task_free()`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tianyan_backend_run_with_noise(
+    backend: *const TianyanBackendC,
+    circuits: *const *const c_char,
+    n_circuits: usize,
+    shots: usize,
+    noise: *const TianyanNoiseModelC,
+) -> *mut TianyanTaskC {
+    clear_last_error();
+    if backend.is_null() {
+        set_last_error("backend must not be NULL");
+        return std::ptr::null_mut();
+    }
+    if noise.is_null() {
+        set_last_error("noise must not be NULL");
+        return std::ptr::null_mut();
+    }
+    let circuit_inputs = match collect_circuits(circuits, n_circuits) {
+        Ok(v) => v,
+        Err(e) => {
+            set_last_error(e);
+            return std::ptr::null_mut();
+        }
+    };
+    let b = unsafe { &*backend };
+    let n = unsafe { &*noise };
+    match b.inner.run_with_noise(circuit_inputs, shots, n.0.clone()) {
+        Ok(t) => match TianyanTaskC::try_new(t) {
+            Ok(task) => Box::into_raw(Box::new(task)),
+            Err(e) => {
+                set_last_error(e);
+                std::ptr::null_mut()
+            }
+        },
         Err(e) => {
             set_last_error(e);
             std::ptr::null_mut()

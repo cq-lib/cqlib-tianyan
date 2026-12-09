@@ -46,10 +46,11 @@
 
 use crate::backend::{CalibrationModeInput, PyTianyanBackend};
 use crate::error::IntoPyResult;
+use crate::noise::PyTianyanNoiseModel;
 use crate::task::PyTaskHandle;
 use cqlib_tianyan::TianyanPlatform;
 use cqlib_tianyan::config::TianyanConfig;
-use cqlib_tianyan::task::CalibrationMode;
+use cqlib_tianyan::task::{CalibrationMode, SubmitOptions};
 use pyo3::prelude::*;
 
 /// Build a `TianyanConfig` from optional keyword arguments.
@@ -201,9 +202,19 @@ impl PyTianyanPlatform {
     ///   or `"disabled"`, as a string or `CalibrationMode` object.
     ///   Only superconducting devices and simulators can submit tasks;
     ///   `"enabled"` rejects non-superconducting devices before submission.
+    /// * `noise` - Keyword-only optional `TianyanNoiseModel`. Required when
+    ///   submitting to `tianyan_swn`; rejected on all other backends before
+    ///   any network request.
     #[pyo3(
-        signature = (circuits, shots, device_name, *, calibration_mode = CalibrationModeInput(CalibrationMode::Auto)),
-        text_signature = "($self, circuits, shots, device_name, *, calibration_mode='auto')"
+        signature = (
+            circuits,
+            shots,
+            device_name,
+            *,
+            calibration_mode = CalibrationModeInput(CalibrationMode::Auto),
+            noise = None,
+        ),
+        text_signature = "($self, circuits, shots, device_name, *, calibration_mode='auto', noise=None)"
     )]
     fn submit(
         &self,
@@ -212,13 +223,21 @@ impl PyTianyanPlatform {
         shots: usize,
         device_name: &str,
         calibration_mode: CalibrationModeInput,
+        noise: Option<PyTianyanNoiseModel>,
     ) -> PyResult<PyTaskHandle> {
         let circuit_inputs: Vec<cqlib_tianyan::device::CircuitInput> =
             circuits.into_iter().map(|s| s.into()).collect();
-        self.inner
-            .submit_with_mode(circuit_inputs, shots, device_name, calibration_mode.0)
-            .map_py_err(py)
-            .map(PyTaskHandle::from)
+        let mut options = SubmitOptions::new().with_calibration_mode(calibration_mode.0);
+        if let Some(model) = noise {
+            options = options.with_noise(model.inner);
+        }
+        let device_name = device_name.to_string();
+        py.detach(|| {
+            self.inner
+                .submit_with_options(circuit_inputs, shots, &device_name, options)
+        })
+        .map_py_err(py)
+        .map(PyTaskHandle::from)
     }
 
     fn __repr__(&self) -> String {

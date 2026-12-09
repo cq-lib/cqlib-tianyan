@@ -23,7 +23,10 @@ use std::os::raw::c_char;
 
 use crate::backend::TianyanBackendC;
 use crate::config::{TianyanConfigC, config_from_c};
-use crate::error::{clear_last_error, cstr_to_str, set_last_error};
+use crate::error::{clear_last_error, cstr_to_str, set_last_error, vec_into_boxed_raw};
+use crate::noise::{
+    TianyanNoiseModelC, TianyanSubmitOptionsC, check_slice_len, submit_options_from_c,
+};
 use crate::task::TianyanTaskC;
 
 /// Opaque handle to the Tianyan platform client.
@@ -170,15 +173,21 @@ pub extern "C" fn tianyan_platform_list_backends(
     let p = unsafe { &*platform };
     match p.0.list_backends() {
         Ok(backends) => {
-            let mut ptrs: Vec<*mut TianyanBackendC> = backends
+            let wrapped: Result<Vec<TianyanBackendC>, String> =
+                backends.into_iter().map(TianyanBackendC::try_new).collect();
+            let items = match wrapped {
+                Ok(v) => v,
+                Err(e) => {
+                    set_last_error(e);
+                    return std::ptr::null_mut();
+                }
+            };
+            let ptrs: Vec<*mut TianyanBackendC> = items
                 .into_iter()
-                .map(|b| Box::into_raw(Box::new(TianyanBackendC(b))))
+                .map(|b| Box::into_raw(Box::new(b)))
                 .collect();
-            // SAFETY: writing through the caller-provided pointer.
-            unsafe { *out_len = ptrs.len() };
-            let raw = ptrs.as_mut_ptr();
-            std::mem::forget(ptrs);
-            raw
+            // SAFETY: `out_len` was validated non-null above.
+            unsafe { vec_into_boxed_raw(ptrs, out_len) }
         }
         Err(e) => {
             set_last_error(e);
@@ -211,7 +220,13 @@ pub extern "C" fn tianyan_platform_get_backend(
     // SAFETY: `platform` was created by this crate.
     let p = unsafe { &*platform };
     match p.0.get_backend(name_str) {
-        Ok(b) => Box::into_raw(Box::new(TianyanBackendC(b))),
+        Ok(b) => match TianyanBackendC::try_new(b) {
+            Ok(backend) => Box::into_raw(Box::new(backend)),
+            Err(e) => {
+                set_last_error(e);
+                std::ptr::null_mut()
+            }
+        },
         Err(e) => {
             set_last_error(e);
             std::ptr::null_mut()
@@ -260,7 +275,132 @@ pub extern "C" fn tianyan_platform_submit(
     // SAFETY: `platform` was created by this crate.
     let p = unsafe { &*platform };
     match p.0.submit(circuit_inputs, shots, device_str) {
-        Ok(t) => Box::into_raw(Box::new(TianyanTaskC(t))),
+        Ok(t) => match TianyanTaskC::try_new(t) {
+            Ok(task) => Box::into_raw(Box::new(task)),
+            Err(e) => {
+                set_last_error(e);
+                std::ptr::null_mut()
+            }
+        },
+        Err(e) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Submit circuits directly with explicit submission options, without a device lookup.
+///
+/// Pass `NULL` for `options` to use default options (`Auto` calibration, no noise).
+/// Returns a heap-allocated `TianyanTaskC` on success, `NULL` on error.
+/// The caller must free the returned pointer with `tianyan_task_free()`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tianyan_platform_submit_with_options(
+    platform: *const TianyanPlatformC,
+    circuits: *const *const c_char,
+    n_circuits: usize,
+    shots: usize,
+    device_name: *const c_char,
+    options: *const TianyanSubmitOptionsC,
+) -> *mut TianyanTaskC {
+    clear_last_error();
+    if platform.is_null() {
+        set_last_error("platform must not be NULL");
+        return std::ptr::null_mut();
+    }
+    let device_str = match cstr_to_str(device_name, "device_name") {
+        Ok(s) => s,
+        Err(e) => {
+            set_last_error(e);
+            return std::ptr::null_mut();
+        }
+    };
+    let opts = match submit_options_from_c(options) {
+        Ok(o) => o,
+        Err(e) => {
+            set_last_error(e);
+            return std::ptr::null_mut();
+        }
+    };
+    let circuit_inputs = match collect_circuits(circuits, n_circuits) {
+        Ok(v) => v,
+        Err(e) => {
+            set_last_error(e);
+            return std::ptr::null_mut();
+        }
+    };
+    // SAFETY: `platform` was created by this crate.
+    let p = unsafe { &*platform };
+    match p
+        .0
+        .submit_with_options(circuit_inputs, shots, device_str, opts)
+    {
+        Ok(t) => match TianyanTaskC::try_new(t) {
+            Ok(task) => Box::into_raw(Box::new(task)),
+            Err(e) => {
+                set_last_error(e);
+                std::ptr::null_mut()
+            }
+        },
+        Err(e) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Submit circuits directly with a `TianyanNoiseModelC` (for `tianyan_swn`),
+/// without a device lookup.
+///
+/// `noise` is borrowed (cloned internally) and must not be `NULL`.
+/// Returns a heap-allocated `TianyanTaskC` on success, `NULL` on error.
+/// The caller must free the returned pointer with `tianyan_task_free()`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tianyan_platform_submit_with_noise(
+    platform: *const TianyanPlatformC,
+    circuits: *const *const c_char,
+    n_circuits: usize,
+    shots: usize,
+    device_name: *const c_char,
+    noise: *const TianyanNoiseModelC,
+) -> *mut TianyanTaskC {
+    clear_last_error();
+    if platform.is_null() {
+        set_last_error("platform must not be NULL");
+        return std::ptr::null_mut();
+    }
+    if noise.is_null() {
+        set_last_error("noise must not be NULL");
+        return std::ptr::null_mut();
+    }
+    let device_str = match cstr_to_str(device_name, "device_name") {
+        Ok(s) => s,
+        Err(e) => {
+            set_last_error(e);
+            return std::ptr::null_mut();
+        }
+    };
+    let circuit_inputs = match collect_circuits(circuits, n_circuits) {
+        Ok(v) => v,
+        Err(e) => {
+            set_last_error(e);
+            return std::ptr::null_mut();
+        }
+    };
+    // SAFETY: `platform` and `noise` were created by this crate.
+    let p = unsafe { &*platform };
+    let n = unsafe { &*noise };
+    match p
+        .0
+        .submit_with_noise(circuit_inputs, shots, device_str, n.0.clone())
+    {
+        Ok(t) => match TianyanTaskC::try_new(t) {
+            Ok(task) => Box::into_raw(Box::new(task)),
+            Err(e) => {
+                set_last_error(e);
+                std::ptr::null_mut()
+            }
+        },
         Err(e) => {
             set_last_error(e);
             std::ptr::null_mut()
@@ -273,9 +413,13 @@ pub(crate) fn collect_circuits(
     circuits: *const *const c_char,
     n: usize,
 ) -> Result<Vec<cqlib_tianyan::device::CircuitInput>, String> {
-    if circuits.is_null() && n > 0 {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if circuits.is_null() {
         return Err("circuits must not be NULL when n_circuits > 0".to_string());
     }
+    check_slice_len::<*const c_char>(n, "circuits")?;
     (0..n)
         .map(|i| {
             // SAFETY: `circuits` is a valid C array of length `n`.

@@ -1,6 +1,6 @@
 # cqlib-tianyan — Python 教程
 
-本教程是使用 **cqlib-tianyan** Python 库与**天衍量子云平台**（`qc.zdxlz.com`）交互的完整指南，涵盖认证、线路提交、结果获取以及读取错误矫正等核心功能。
+本教程是使用 **cqlib-tianyan** Python 库与**天衍量子云平台**（`qc.zdxlz.com`）交互的完整指南，涵盖认证、线路提交、结果获取、读取错误矫正以及带噪声仿真等核心功能。
 
 ---
 
@@ -14,8 +14,9 @@
 6. [读取误差矫正](#6-读取误差矫正)
 7. [批量提交](#7-批量提交)
 8. [进阶：CalibrationMode](#8-进阶calibrationmode)
-9. [错误处理](#9-错误处理)
-10. [运行测试](#10-运行测试)
+9. [带噪声仿真（`tianyan_swn`）](#9-带噪声仿真tianyan_swn)
+10. [错误处理](#10-错误处理)
+11. [运行测试](#11-运行测试)
 
 ---
 
@@ -116,15 +117,19 @@ for b in backends:
 
 仅 `Superconducting` 支持下载配置和读取误差校准；依赖配置的比特数查询也仅支持超导设备。
 
-仅 `Superconducting` 和 `Simulator` 可提交任务，`Photonic` 和 `IonTrap` 在提交前报错。
+仅 `Superconducting` 和 `Simulator` 可提交任务，`Photonic` 和 `IonTrap` 在提交前报错。其中 `tianyan_swn` 是密度矩阵带噪声仿真机，提交时必须通过关键字参数 `noise` 传入非空的 `TianyanNoiseModel`（见[第 9 节](#9-带噪声仿真tianyan_swn)）。
 
 `Auto` 对非超导设备跳过配置下载和校准，返回原始计数；非超导设备显式设置 `Enabled` 会在提交前报错。`Disabled` 始终返回原始计数。`is_available` 只反映运行状态，不代表设备支持提交任务。
 
-### 3.2 获取指定后端
+### 3.2 获取指定后端与原生门集
 
 ```python
 backend = platform.get_backend("tianyan-287")
 print(f"已选择: {backend.name} ({backend.status})")
+
+# 查询平台目录中该后端支持的原生门集（超导真机与 tianyan_swn 等仿真机均支持）
+native_gates = backend.native_gates()
+print("原生门集:", [g.name for g in native_gates])
 ```
 
 ### 3.3 查看设备拓扑
@@ -320,7 +325,7 @@ task = backend.run(circuits, 1000)
 
 在提交时指定矫正模式（接受字符串或 `CalibrationMode` 对象）：
 
-`run(circuits, shots, *, calibration_mode="auto")` 的校准参数只能按关键字传入，
+`run(circuits, shots, *, calibration_mode="auto", noise=None)` 的校准与噪声参数只能按关键字传入，
 `platform.submit()` 也支持同名参数。以下调用展示不同选项，每次调用都会提交新任务。
 旧的 `run_raw()`、`run_with_mode()` 作为兼容别名保留，并发出 `DeprecationWarning`。
 
@@ -346,14 +351,119 @@ assert mode == CalibrationMode("disabled")  # True
 
 ---
 
-## 9. 错误处理
+## 9. 带噪声仿真（`tianyan_swn`）
 
-所有可能失败的操作都会抛出异常。**注意**：在 abi3 模式下，`TianyanError` 不能按类型捕获，请捕获 `Exception`：
+天衍平台的密度矩阵带噪声仿真机（`tianyan_swn`）支持在线路执行期间同时注入门噪声与测量（读取）噪声。提交时必须通过关键字参数 `noise` 传入非空的 `TianyanNoiseModel`；向其他后端传入 `noise` 会在发送 HTTP 前本地报错。
+
+### 9.1 门噪声通道（`GateNoise`）
+
+`GateNoise` 提供 6 个工厂方法，所有概率均需位于 `[0.0, 1.0]` 且最多 3 位小数，非法参数在构造时即抛出 `ValueError`：
+
+| 工厂方法 | `noise_type` | 说明 |
+|----------|--------------|------|
+| `GateNoise.bit_flip(prob)` | `"bitflip"` | 比特翻转通道（Pauli-X 错误概率 `prob`） |
+| `GateNoise.phase_flip(prob)` | `"phaseflip"` | 相位翻转通道（Pauli-Z 错误概率 `prob`） |
+| `GateNoise.phase_bit_flip(prob)` | `"phasebitflip"` | 相位比特翻转通道（Pauli-Y 错误概率 `prob`） |
+| `GateNoise.depolarizing(prob, num_qubits=1)` | `"depolarizing"` | 去极化通道（Qiskit 约定：`prob = 1.0` 为最大混合态），`num_qubits` 为 `1` 或 `2` |
+| `GateNoise.pauli(ops, num_qubits=1)` | `"pauli"` | 自定义 Pauli 通道，`ops` 为 `[(算符串, 概率)]`（如 `[("x", 0.1), ("i", 0.9)]`），算符长度为 `num_qubits`（`1` 或 `2`），仅允许 `i/x/y/z` 且不重复，概率和必须为 `1.0` |
+| `GateNoise.damping(amplitude_prob, phase_prob, dissipation_state=0.0)` | `"damping"` | 广义振幅 + 相位阻尼通道：`amplitude_prob` 为振幅阻尼概率、`phase_prob` 为相位阻尼概率、`dissipation_state` 为激发态布居（默认 `0.0`，向 `\|0⟩` 弛豫） |
+
+### 9.2 读取噪声（`ReadoutNoise`）
+
+`ReadoutNoise` 使用 2ⁿ × 2ⁿ 的行主序混淆矩阵描述测量错误，元素 `matrix[i][j] = P(测量态 j | 真实态 i)`；多比特规则中 `qubits[0]` 为最高位（MSB）：
+
+| 工厂方法 | 说明 |
+|----------|------|
+| `ReadoutNoise.single_qubit(p_0_given_1, p_1_given_0)` | 单比特快捷构造（`p_0_given_1 = P(0\|1)`，`p_1_given_0 = P(1\|0)`），生成 `[[1 - p_1_given_0, p_1_given_0], [p_0_given_1, 1 - p_0_given_1]]` |
+| `ReadoutNoise.from_matrix(matrix)` / `ReadoutNoise(matrix)` | 任意 `n` 比特混淆矩阵（`dim = 2^n`，`n >= 1`），要求方阵、元素在 `[0.0, 1.0]` 且最多 3 位小数、每行和为 `1.0` |
+
+> **严格行求和说明**：天衍服务端按严格 IEEE-754 浮点判等检查读取矩阵每行之和。客户端在 `from_matrix()` 时会同步校验千分位整数和等于 `1000` 及左折叠 `float` 和严格等于 `1.0`，提前拒绝类似 `[0.7, 0.1, 0.1, 0.1]`（浮点累加为 `0.9999999999999999`）的输入。
+
+### 9.3 组装规则与调试（`TianyanNoiseModel`）
+
+`TianyanNoiseModel` 支持三类规则，所有 `add_*` 方法均原地修改模型并返回 `None`，同时支持 `len(model)`、`bool(model)`、`==`、`copy.copy()` / `copy.deepcopy()`：
+
+| 方法 | 说明 |
+|------|------|
+| `model.add_gate_noise(noise, gates, qubits)` | 指定比特门噪声（`add_type = 0`）；`gates` 自动转小写并归一 QCIS 别名（如 `SDG` → `"sd"`、`TDG` → `"td"`、`RXX`/`PAULI_RXX` → `"paulirxx"`） |
+| `model.add_all_qubit_gate_noise(noise, gates)` | 全部比特上的指定门噪声（`add_type = 1`） |
+| `model.add_readout_noise(noise, qubits)` | 读取混淆矩阵噪声（`add_type = 2`），要求 `len(qubits) == noise.num_qubits` |
+| `model.to_dict()` / `model.to_json()` | 导出天衍线协议 `{"noise": ..., "nm": ...}` 字典或 JSON 字符串（自动对相同通道去重） |
+
+### 9.4 常见校验与异常规则
+
+- **构造与添加阶段**：概率越界、超过 3 位小数、负比特索引、矩阵行和非 1、2-qubit 通道绑定已知非 2-qubit 门（如单比特门或三比特 `CCX`）或少于 2 个比特、以及同一通道重复添加到相同规则类型（`add_type`）均会抛出 `ValueError`（天衍服务端不允许重复通道定义，也不允许同一 `noise_id` 重复相同 `add_type`；为多比特分别添加单比特读取噪声时需提供各自独立的误差参数，或使用 $2^n \times 2^n$ 联合读取矩阵）。
+- **提交阶段**：向 `tianyan_swn` 提交未带 `noise` 或传入空模型、向非 `tianyan_swn` 后端传入 `noise`、或在 `tianyan_swn` 上显式指定 `calibration_mode="enabled"`，均会在发送 HTTP 请求前本地报错。
+- **批量提交与线程安全**：超过 50 条线路拆批提交时，每批自动携带相同的 `noise` / `nm`；提交网络请求期间会释放 GIL。
+
+### 9.5 完整端到端示例：Bernstein–Vazirani 算法（构建 → 按后端原生门集编译 → 挂噪声 → 提交执行）
+
+下面以 **3 比特 Bernstein–Vazirani 算法**（寻找秘密比特串 `s = "101"`，共 3 个数据比特 + 1 个辅助比特；无噪时 100% 测量到 `"101"`）为例，演示完整的 `cqlib` + `cqlib-tianyan` 工作流：先从 `tianyan_swn` 拉取平台原生门集，再用 `cqlib.compile.compile` 将逻辑门 `H`/`X`/`CX` 编译为原生基础门集，最后按原生单/双比特门自动构建 `TianyanNoiseModel` 并提交执行：
 
 ```python
+from cqlib import Circuit
+from cqlib.compile import compile as cq_compile
+from cqlib.ir import qcis
+from cqlib_tianyan import GateNoise, ReadoutNoise, TianyanNoiseModel
+
+# 1. 指定密度矩阵带噪声后端，并从平台拉取原生门集
+backend = platform.get_backend("tianyan_swn")
+native_gates = backend.native_gates()
+print("tianyan_swn 原生门集:", [g.name for g in native_gates])
+
+# 2. 使用 cqlib 构建 3 比特 Bernstein–Vazirani 线路（秘密串 s = "101"）
+secret = "101"
+n = len(secret)
+qc = Circuit(n + 1)
+qc.x(n)
+for q in range(n + 1):
+    qc.h(q)
+# Oracle：对 s 中为 '1' 的位施加 CX(数据比特 -> 辅助比特)
+for q, bit in enumerate(reversed(secret)):
+    if bit == "1":
+        qc.cx(q, n)
+for q in range(n):
+    qc.h(q)
+    qc.measure(q)
+
+# 3. 按后端原生门集做量子门编译，并导出 QCIS
+compiled = cq_compile(qc, target_basis=native_gates)
+qcis_str = qcis.dumps(compiled.circuit)
+
+# 4. 按后端原生单/双比特门自动构建 TianyanNoiseModel
+one_q_gates = [g.name for g in native_gates if g.standard_gate.num_qubits == 1]
+two_q_gates = [g.name for g in native_gates if g.standard_gate.num_qubits == 2]
+
+model = TianyanNoiseModel()
+model.add_all_qubit_gate_noise(
+    GateNoise.depolarizing(0.002, num_qubits=1), one_q_gates
+)
+model.add_all_qubit_gate_noise(
+    GateNoise.depolarizing(0.01, num_qubits=2), two_q_gates
+)
+# 为每个被测比特配置各自独立的读取误差参数
+readout_params = [(0.02, 0.01), (0.025, 0.015), (0.015, 0.01)]
+for q, (p0_given_1, p1_given_0) in enumerate(readout_params):
+    model.add_readout_noise(ReadoutNoise.single_qubit(p0_given_1, p1_given_0), [q])
+
+# 5. 提交到 tianyan_swn 并查看测量结果（也可使用 platform.submit(..., noise=model)）
+task = backend.run([qcis_str], shots=2000, noise=model)
+results = task.wait(timeout=120.0, poll_interval=5.0)
+print("Bernstein–Vazirani 带噪声仿真结果:", results[0].counts)
+```
+
+---
+
+## 10. 错误处理
+
+认证、网络请求和任务操作的天衍平台错误会抛出 `TianyanError`，它继承自 `RuntimeError`。噪声参数或规则校验失败时会抛出 `ValueError`。
+
+```python
+from cqlib_tianyan import TianyanError, TianyanPlatform
+
 try:
     platform = TianyanPlatform.login("invalid_key")
-except Exception as e:
+except TianyanError as e:
     print(f"登录失败: {e}")
 ```
 
@@ -364,12 +474,13 @@ except Exception as e:
 | 登录失败或 Token 无效 | 认证相关错误 |
 | 网络或 HTTP 错误 | 连接超时等 |
 | 找不到指定后端 | 设备不存在 |
-| 参数错误 | 空线路列表、shots=0 等 |
+| 噪声参数或规则不合法 | `ValueError`（概率越界、超过 3 位小数、行和非 1、元数不匹配等） |
+| 提交参数错误 | 空线路列表、`shots=0`、`tianyan_swn` 缺少噪声模型等 |
 | 超时 | `wait()` 在 timeout 内未收到全部结果 |
 
 ---
 
-## 10. 运行测试
+## 11. 运行测试
 
 ### 环境变量
 

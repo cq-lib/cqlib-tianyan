@@ -44,8 +44,11 @@ pub(crate) fn clear_last_error() {
 pub extern "C" fn tianyan_last_error() -> *mut c_char {
     LAST_ERROR.with(|slot| match slot.borrow().as_deref() {
         Some(msg) => CString::new(msg)
-            .map(|s| s.into_raw())
-            .unwrap_or(std::ptr::null_mut()),
+            .unwrap_or_else(|_| {
+                let escaped = msg.replace('\0', "\\0");
+                CString::new(escaped).expect("escaped error message contains no NUL bytes")
+            })
+            .into_raw(),
         None => std::ptr::null_mut(),
     })
 }
@@ -83,4 +86,107 @@ pub(crate) fn str_to_cstring(s: &str) -> *mut c_char {
     CString::new(s)
         .map(|cs| cs.into_raw())
         .unwrap_or(std::ptr::null_mut())
+}
+
+/// Helper: convert a `&str` into an owned NUL-terminated [`CString`], rejecting
+/// interior NUL bytes so C callers never receive truncated, collided, or `NULL`
+/// strings inside a successful response.
+pub(crate) fn str_to_cstring_checked(s: &str, field: &str) -> Result<CString, String> {
+    CString::new(s).map_err(|_| format!("{field} contains an interior NUL byte"))
+}
+
+/// Convert a `Vec<T>` into an exact-sized raw array pointer backed by `Box<[T]>`
+/// and write its length to `*out_len`.
+///
+/// Using `Box<[T]>` guarantees the backing allocation has the exact layout for
+/// `len` elements, so the paired free function can reclaim it safely without
+/// needing the original `Vec` capacity.
+///
+/// # Safety
+/// `out_len` must be a valid, writable, non-null pointer.
+pub(crate) unsafe fn vec_into_boxed_raw<T>(vec: Vec<T>, out_len: *mut usize) -> *mut T {
+    let slice: Box<[T]> = vec.into_boxed_slice();
+    let len = slice.len();
+    unsafe {
+        *out_len = len;
+    }
+    Box::into_raw(slice) as *mut T
+}
+
+/// Reclaim a raw array created by [`vec_into_boxed_raw`], dropping each element
+/// via `drop_elem` before freeing the slice with its exact allocation layout.
+///
+/// Passing `NULL` or `len == 0` is a safe no-op.
+///
+/// # Safety
+/// When `ptr` is non-null and `len > 0`, `(ptr, len)` must have been returned by
+/// [`vec_into_boxed_raw`] and must not have been freed already.
+pub(crate) unsafe fn free_boxed_raw_slice<T>(
+    ptr: *mut T,
+    len: usize,
+    mut drop_elem: impl FnMut(T),
+) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    let slice = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) };
+    for elem in slice {
+        drop_elem(elem);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn str_to_cstring_checked_validates_nul_termination_and_rejects_interior_nuls() {
+        let normal = str_to_cstring_checked("tianyan-287", "backend name").unwrap();
+        assert_eq!(normal.as_bytes_with_nul(), b"tianyan-287\0");
+        assert_eq!(
+            unsafe { CStr::from_ptr(normal.as_ptr()) }.to_str().unwrap(),
+            "tianyan-287"
+        );
+
+        let err = str_to_cstring_checked("q-\u{0000}1", "task_ids[1]").unwrap_err();
+        assert!(err.contains("task_ids[1]"));
+        assert!(err.contains("interior NUL"));
+    }
+
+    #[test]
+    fn boxed_raw_slice_handles_excess_capacity_and_empty_vec() {
+        // Explicit capacity > len would be UB under Vec::from_raw_parts(ptr, len, len).
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut vec: Vec<*mut AtomicUsize> = Vec::with_capacity(64);
+        for _ in 0..3 {
+            vec.push(Box::into_raw(Box::new(AtomicUsize::new(1))));
+        }
+        assert!(vec.capacity() > vec.len());
+
+        let mut len = 0usize;
+        let ptr = unsafe { vec_into_boxed_raw(vec, &mut len) };
+        assert!(!ptr.is_null());
+        assert_eq!(len, 3);
+        unsafe {
+            free_boxed_raw_slice(ptr, len, |elem| {
+                assert_eq!(Box::from_raw(elem).load(Ordering::Relaxed), 1);
+                drops.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 3);
+
+        // Empty Vec with excess capacity: non-null dangling ptr, len = 0, free is safe no-op.
+        let empty: Vec<*mut usize> = Vec::with_capacity(16);
+        let mut empty_len = 99usize;
+        let empty_ptr = unsafe { vec_into_boxed_raw(empty, &mut empty_len) };
+        assert!(!empty_ptr.is_null());
+        assert_eq!(empty_len, 0);
+        unsafe {
+            free_boxed_raw_slice(empty_ptr, empty_len, |_| {
+                panic!("drop_elem must not run for empty slice");
+            });
+        }
+    }
 }

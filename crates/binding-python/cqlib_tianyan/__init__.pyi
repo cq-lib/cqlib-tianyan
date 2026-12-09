@@ -32,12 +32,11 @@ Example:
     ...     print(f"{b.name}: {b.status}")
 """
 
-from typing import List, Optional, final
+from typing import Any, Dict, List, Optional, Sequence, Tuple, final
 from cqlib.device import ExecutionResult, Device
 
 __version__: str
 
-@final
 class TianyanError(RuntimeError):
     """
     Exception raised for Tianyan platform operation failures.
@@ -140,6 +139,175 @@ class CalibrationMode:
     def __init__(self, value: str) -> None: ...
     def __repr__(self) -> str: ...
     def __str__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class GateNoise:
+    """
+    Gate-attached quantum noise channel for the Tianyan ``tianyan_swn`` simulator.
+
+    All probability parameters must lie in ``[0.0, 1.0]`` with at most 3 decimal places.
+
+    Example:
+        >>> bf = GateNoise.bit_flip(0.1)
+        >>> dp = GateNoise.depolarizing(0.05, num_qubits=2)
+        >>> pauli = GateNoise.pauli([("x", 0.3), ("i", 0.7)])
+        >>> damp = GateNoise.damping(0.2, 0.1, dissipation_state=0.0)
+    """
+
+    @property
+    def noise_type(self) -> str:
+        """The Tianyan wire ``noise_type`` string."""
+        ...
+
+    @staticmethod
+    def bit_flip(prob: float) -> "GateNoise":
+        """Create a bit-flip channel (``noise_type = "bitflip"``)."""
+        ...
+
+    @staticmethod
+    def phase_flip(prob: float) -> "GateNoise":
+        """Create a phase-flip channel (``noise_type = "phaseflip"``)."""
+        ...
+
+    @staticmethod
+    def phase_bit_flip(prob: float) -> "GateNoise":
+        """Create a bit-phase-flip channel (``noise_type = "phasebitflip"``)."""
+        ...
+
+    @staticmethod
+    def depolarizing(prob: float, num_qubits: int = 1) -> "GateNoise":
+        """
+        Create a 1- or 2-qubit depolarizing channel (``noise_type = "depolarizing"``).
+
+        Uses the Tianyan/Qiskit convention where ``prob = 1.0`` maps any state to
+        the maximally mixed state. ``num_qubits`` must be 1 or 2.
+        """
+        ...
+
+    @staticmethod
+    def pauli(
+        ops: Sequence[Tuple[str, float]],
+        num_qubits: int = 1,
+    ) -> "GateNoise":
+        """
+        Create a 1- or 2-qubit general Pauli channel (``noise_type = "pauli"``).
+
+        Operator strings are normalized to lowercase. Probabilities must have
+        at most 3 decimal places and sum to 1.0.
+        """
+        ...
+
+    @staticmethod
+    def damping(
+        amplitude_prob: float,
+        phase_prob: float,
+        dissipation_state: float = 0.0,
+    ) -> "GateNoise":
+        """Create a combined amplitude/phase damping channel (``noise_type = "damping"``)."""
+        ...
+
+    def __copy__(self) -> "GateNoise": ...
+    def __deepcopy__(self, memo: object) -> "GateNoise": ...
+    def __eq__(self, other: object) -> bool: ...
+    def __repr__(self) -> str: ...
+
+@final
+class ReadoutNoise:
+    """
+    Measurement (readout) confusion-matrix noise for ``tianyan_swn`` (``noise_type = "readout"``).
+
+    The matrix has shape ``2^n x 2^n`` (``n >= 1``), where entry ``[i][j]`` is ``P(j | i)``.
+    """
+
+    @property
+    def matrix(self) -> List[List[float]]:
+        """Copy of the confusion matrix as nested lists."""
+        ...
+
+    @property
+    def num_qubits(self) -> int:
+        """Number of qubits ``n`` covered by this ``2^n x 2^n`` matrix."""
+        ...
+
+    def __init__(self, matrix: Sequence[Sequence[float]]) -> None: ...
+    @staticmethod
+    def from_matrix(matrix: Sequence[Sequence[float]]) -> "ReadoutNoise":
+        """Construct a ``2^n x 2^n`` readout confusion-matrix noise model."""
+        ...
+
+    @staticmethod
+    def single_qubit(p_0_given_1: float, p_1_given_0: float) -> "ReadoutNoise":
+        """Construct a single-qubit (2x2) readout noise model from asymmetric error rates."""
+        ...
+
+    def __copy__(self) -> "ReadoutNoise": ...
+    def __deepcopy__(self, memo: object) -> "ReadoutNoise": ...
+    def __eq__(self, other: object) -> bool: ...
+    def __repr__(self) -> str: ...
+
+@final
+class TianyanNoiseModel:
+    """
+    Tianyan cloud platform noise model for submitting jobs to ``tianyan_swn``.
+
+    Distinct from ``cqlib.device.NoiseModel``: models the Tianyan platform's
+    ``noise`` and ``nm`` wire protocol and validates all platform constraints
+    before submission.
+
+    Example:
+        >>> model = TianyanNoiseModel()
+        >>> model.add_gate_noise(GateNoise.bit_flip(0.1), ["h", "x"], [0, 1])
+        >>> model.add_all_qubit_gate_noise(GateNoise.depolarizing(0.05, num_qubits=2), ["cz"])
+        >>> model.add_readout_noise(ReadoutNoise.single_qubit(0.02, 0.01), [0])
+        >>> task = backend.run(["H Q0\\nM Q0"], shots=1000, noise=model)
+    """
+
+    def __init__(self) -> None: ...
+    def add_gate_noise(
+        self,
+        noise: GateNoise,
+        gates: Sequence[str],
+        qubits: Sequence[int],
+    ) -> None:
+        """Add gate noise targeting specific gates and qubits (``add_type = 0``)."""
+        ...
+
+    def add_all_qubit_gate_noise(
+        self,
+        noise: GateNoise,
+        gates: Sequence[str],
+    ) -> None:
+        """Add gate noise targeting specific gates across all qubits (``add_type = 1``)."""
+        ...
+
+    def add_readout_noise(
+        self,
+        noise: ReadoutNoise,
+        qubits: Sequence[int],
+    ) -> None:
+        """Add readout confusion-matrix noise on specific qubits (``add_type = 2``)."""
+        ...
+
+    def is_empty(self) -> bool:
+        """Return True if no noise rules have been added."""
+        ...
+
+    def to_json(self) -> str:
+        """Serialise to the exact ``{"noise": [...], "nm": [...]}`` wire JSON string."""
+        ...
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialise to a Python dict matching the ``{"noise": [...], "nm": [...]}`` payload."""
+        ...
+
+    def __len__(self) -> int: ...
+    def __bool__(self) -> bool: ...
+    def __copy__(self) -> "TianyanNoiseModel": ...
+    def __deepcopy__(self, memo: object) -> "TianyanNoiseModel": ...
+    def __eq__(self, other: object) -> bool: ...
+    def __repr__(self) -> str: ...
 
 @final
 class TianyanConfig:
@@ -247,6 +415,7 @@ class TianyanBackend:
         shots: int,
         *,
         calibration_mode: str | CalibrationMode = "auto",
+        noise: Optional[TianyanNoiseModel] = None,
     ) -> TaskHandle:
         """
         Submit circuits and return a task handle.
@@ -262,6 +431,8 @@ class TianyanBackend:
                 CalibrationMode object. Keyword-only; defaults to "auto".
                 "enabled" rejects non-superconducting devices before submission.
                 Missing calibration data raises an error when retrieving results.
+            noise: Optional TianyanNoiseModel. Required when submitting to
+                ``tianyan_swn``; rejected on all other backends before submission.
 
         Returns:
             TaskHandle: A handle that can be used to poll for results.
@@ -308,6 +479,24 @@ class TianyanBackend:
         Raises:
             ValueError: If mode is not a recognized value.
             TianyanError: If submission fails.
+        """
+        ...
+
+    def native_gates(self) -> List[Any]:
+        """
+        Fetch the native gate set supported by this backend from the platform catalog.
+
+        Unlike `device_config()` and `num_qubits()`, this does not require hardware
+        calibration configuration and works for any backend present in the platform
+        gate catalog — including superconducting devices and simulators such as
+        ``tianyan_swn``.
+
+        Returns:
+            List[Instruction]: `cqlib.circuit.Instruction` objects suitable for
+            passing directly to `cqlib.compile.compile(circuit, target_basis=...)`.
+
+        Raises:
+            TianyanError: If the gate catalog cannot be retrieved or parsed.
         """
         ...
 
@@ -547,12 +736,13 @@ class TianyanPlatform:
         device_name: str,
         *,
         calibration_mode: str | CalibrationMode = "auto",
+        noise: Optional[TianyanNoiseModel] = None,
     ) -> TaskHandle:
         """
         Submit circuits without fetching a backend handle first.
 
         Equivalent to `platform.get_backend(device_name).run(circuits, shots,
-        calibration_mode=calibration_mode)`,
+        calibration_mode=calibration_mode, noise=noise)`,
         but skips the extra device-list network round-trip.
 
         Args:
@@ -562,6 +752,8 @@ class TianyanPlatform:
             calibration_mode: Keyword-only calibration policy; accepts "auto"
                 (default), "enabled", "disabled", or a CalibrationMode object.
                 Uses the same device restrictions as TianyanBackend.run().
+            noise: Optional TianyanNoiseModel. Required when submitting to
+                ``tianyan_swn``; rejected on all other backends before submission.
 
         Returns:
             TaskHandle: A handle for tracking the submission.
@@ -574,14 +766,17 @@ class TianyanPlatform:
     def __repr__(self) -> str: ...
 
 __all__ = [
-    "TianyanError",
+    "CalibrationMode",
     "DeviceStatus",
     "DeviceToll",
     "DeviceType",
-    "CalibrationMode",
-    "TianyanConfig",
-    "TianyanBackend",
+    "GateNoise",
+    "ReadoutNoise",
     "TaskHandle",
+    "TianyanBackend",
+    "TianyanConfig",
+    "TianyanError",
+    "TianyanNoiseModel",
     "TianyanPlatform",
     "__version__",
 ]

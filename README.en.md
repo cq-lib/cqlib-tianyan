@@ -21,6 +21,7 @@ Client library for the **Tianyan Quantum Cloud Platform** — Rust, Python, and 
 - ⚛️ **Circuit submission** — submit QCIS circuits in bulk (auto-batched, up to 50 per request)
 - 📊 **Result polling** — blocking wait or non-blocking status snapshot
 - 🎯 **Readout error mitigation** — inverse confusion matrix method, enabled by default (≤ 14 qubits)
+- 🌫️ **Noisy simulation** — build structured `TianyanNoiseModel` definitions (gate + readout noise) for `tianyan_swn`
 
 The core library is implemented in Rust and ships with **Python** (PyO3) and **C** (cbindgen) bindings.
 

@@ -29,6 +29,7 @@ use crate::config::{QUERY_RESULT_PATH, SUBMIT_PATH};
 use crate::device::{CircuitInput, DeviceType};
 use crate::device_config::{self, ReadoutCalibrationData};
 use crate::error::TianyanError;
+use crate::noise::{self, NOISY_SIMULATOR_CODE, TianyanNoiseModel, WireNoiseItem, WireNoiseRule};
 use cqlib_core::circuit::Qubit;
 use cqlib_core::device::result::{ExecutionResult, Outcome, Status};
 use serde::{Deserialize, Serialize};
@@ -98,6 +99,52 @@ impl CalibrationMode {
     }
 }
 
+/// Options controlling circuit submission on the Tianyan platform.
+///
+/// Use [`SubmitOptions::default`] or builder helpers to configure
+/// readout calibration policy and/or a [`TianyanNoiseModel`] for `tianyan_swn`:
+///
+/// ```rust
+/// use cqlib_tianyan::{CalibrationMode, GateNoise, SubmitOptions, TianyanNoiseModel};
+///
+/// let mut noise = TianyanNoiseModel::new();
+/// noise.add_all_qubit_gate_noise(GateNoise::bit_flip(0.05)?, ["x"])?;
+///
+/// let options = SubmitOptions::new()
+///     .with_calibration_mode(CalibrationMode::Disabled)
+///     .with_noise(noise);
+/// # assert!(options.noise.is_some());
+/// # Ok::<(), cqlib_tianyan::TianyanError>(())
+/// ```
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SubmitOptions {
+    /// Controls whether readout error mitigation is applied when fetching results.
+    pub calibration_mode: CalibrationMode,
+    /// Optional Tianyan platform noise model (required for `tianyan_swn`,
+    /// rejected on all other backends).
+    pub noise: Option<TianyanNoiseModel>,
+}
+
+impl SubmitOptions {
+    /// Create default submission options (`CalibrationMode::Auto`, no noise model).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the readout calibration mode.
+    pub fn with_calibration_mode(mut self, mode: CalibrationMode) -> Self {
+        self.calibration_mode = mode;
+        self
+    }
+
+    /// Attach a [`TianyanNoiseModel`] for noisy simulation on `tianyan_swn`.
+    pub fn with_noise(mut self, noise: TianyanNoiseModel) -> Self {
+        self.noise = Some(noise);
+        self
+    }
+}
+
 /// Request body for the batch circuit submission endpoint.
 ///
 /// Field names and structure mirror the Python SDK's `submit_experiment` call:
@@ -119,6 +166,12 @@ struct SubmitRequest {
     /// Optional lab name.
     #[serde(skip_serializing_if = "Option::is_none")]
     lab_name: Option<String>,
+    /// Optional Tianyan noise channel definitions (used by `tianyan_swn`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    noise: Option<Vec<WireNoiseItem>>,
+    /// Optional Tianyan noise application rules (`nm` on the wire).
+    #[serde(rename = "nm", skip_serializing_if = "Option::is_none")]
+    rules: Option<Vec<WireNoiseRule>>,
 }
 
 #[derive(Deserialize)]
@@ -295,7 +348,7 @@ impl TaskHandle {
         circuits: Vec<CircuitInput>,
         shots: usize,
         device_name: &str,
-        calibration_mode: CalibrationMode,
+        options: SubmitOptions,
     ) -> Result<Self, TianyanError> {
         if circuits.is_empty() {
             return Err(TianyanError::InvalidInput(
@@ -309,7 +362,7 @@ impl TaskHandle {
         }
 
         // Validate capabilities before converting circuits or submitting any batch.
-        calibration_mode.should_calibrate(device_name)?;
+        options.calibration_mode.should_calibrate(device_name)?;
         if !matches!(
             DeviceType::from_code(device_name),
             Some(DeviceType::Superconducting | DeviceType::Simulator)
@@ -318,6 +371,23 @@ impl TaskHandle {
                 "task submission is only supported for superconducting devices and simulators: {device_name}"
             )));
         }
+
+        // Validate noise model compatibility and serialize wire payload up-front.
+        let supports_noise = noise::supports_noise_model(device_name);
+        let wire_noise = match (&options.noise, supports_noise) {
+            (Some(model), true) => Some(model.to_wire()?),
+            (Some(_), false) => {
+                return Err(TianyanError::InvalidInput(format!(
+                    "TianyanNoiseModel is only supported on '{NOISY_SIMULATOR_CODE}', got '{device_name}'"
+                )));
+            }
+            (None, true) => {
+                return Err(TianyanError::InvalidInput(format!(
+                    "'{device_name}' requires a non-empty TianyanNoiseModel; pass a noise model via the backend/platform submission options"
+                )));
+            }
+            (None, false) => None,
+        };
 
         // Convert all circuit inputs to QCIS strings up-front.
         let qcis_list: Vec<String> = circuits
@@ -346,6 +416,8 @@ impl TaskHandle {
                 is_verify: true,
                 lab_id: None,
                 lab_name: None,
+                noise: wire_noise.as_ref().map(|w| w.noise.clone()),
+                rules: wire_noise.as_ref().map(|w| w.nm.clone()),
             };
             let resp: crate::client::ApiResponse<SubmitResponseData> =
                 client.post(SUBMIT_PATH, &req)?;
@@ -358,7 +430,7 @@ impl TaskHandle {
             device_name: device_name.to_string(),
             shots,
             submitted_at,
-            calibration_mode,
+            calibration_mode: options.calibration_mode,
             client,
         })
     }

@@ -1,6 +1,6 @@
 # cqlib-tianyan — C Tutorial
 
-A complete guide to using the **cqlib-tianyan** C binding to authenticate with, submit quantum circuits to, and retrieve calibrated results from the **Tianyan Quantum Cloud Platform** (`qc.zdxlz.com`).
+A complete guide to using the **cqlib-tianyan** C binding to authenticate with, submit quantum circuits to, run noisy simulations on, and retrieve calibrated results from the **Tianyan Quantum Cloud Platform** (`qc.zdxlz.com`).
 
 The C binding wraps the Rust core via `extern "C"` functions. It is suitable for embedding in C or C++ projects, or for bridging to other languages that can call C shared libraries.
 
@@ -15,8 +15,9 @@ The C binding wraps the Rust core via `extern "C"` functions. It is suitable for
 5. [Retrieving Results](#5-retrieving-results)
 6. [Batch Submission](#6-batch-submission)
 7. [Advanced: CalibrationMode](#7-advanced-calibrationmode)
-8. [Error Handling](#8-error-handling)
-9. [Memory Management](#9-memory-management)
+8. [Noisy Simulation (`tianyan_swn`)](#8-noisy-simulation-tianyan_swn)
+9. [Error Handling](#9-error-handling)
+10. [Memory Management](#10-memory-management)
 
 ---
 
@@ -231,7 +232,7 @@ Passing a `NULL` backend returns `-1`.
 
 Only `Superconducting` devices support configuration downloads and readout calibration; qubit-count queries that depend on configuration have the same restriction.
 
-Only `Superconducting` and `Simulator` devices can submit tasks; `Photonic` and `IonTrap` submissions fail locally.
+Only `Superconducting` and `Simulator` devices can submit tasks; `Photonic` and `IonTrap` submissions fail locally. Note that `tianyan_swn` is a density-matrix noisy simulator and requires a non-empty `TianyanNoiseModelC` via `tianyan_backend_run_with_noise()` / `tianyan_backend_run_with_options()` (or `tianyan_platform_submit_with_*()`, see [Section 8](#8-noisy-simulation-tianyan_swn)).
 
 `Auto` skips configuration download and calibration for non-superconducting devices and returns raw counts. Explicitly selecting `Enabled` on a non-superconducting device fails before submission. `Disabled` always returns raw counts. `is_available` reports running status only; it does not guarantee submission support.
 
@@ -264,6 +265,21 @@ if (tianyan_backend_num_qubits(backend, &num_qubits)) {
 > **Lifetimes**: `tianyan_backend_name()` and `tianyan_backend_display_name()` return `const char *` pointers whose lifetime is tied to the `TianyanBackendC` object. Do **not** free these strings; do **not** use them after the backend is freed.
 
 `tianyan_backend_num_qubits()` supports only superconducting devices; other types return failure and set an error. It may download and parse the backend configuration on first use. It reports the physical qubit count, including disabled qubits.
+
+To fetch the backend's **native gate set** from the platform catalog (supported on both superconducting devices and simulators such as `tianyan_swn`), call `tianyan_backend_native_gates()`:
+
+```c
+size_t n_native = 0;
+char **native_gates = tianyan_backend_native_gates(backend, &n_native);
+if (native_gates) {
+    printf("Native gates (%zu):", n_native);
+    for (size_t i = 0; i < n_native; i++) {
+        printf(" %s", native_gates[i]);
+    }
+    printf("\n");
+    tianyan_backend_native_gates_free(native_gates, n_native);
+}
+```
 
 ---
 
@@ -462,14 +478,158 @@ TianyanResultList *raw_results =
 
 ---
 
-## 8. Error Handling
+## 8. Noisy Simulation (`tianyan_swn`)
+
+Submitting jobs to the Tianyan density-matrix noisy simulator (`tianyan_swn`) **requires** a non-empty `TianyanNoiseModelC`. Passing a noise model to any other backend fails locally before any HTTP request is sent.
+
+### 8.1 Gate & readout channel constructors
+
+All probabilities must lie in `[0.0, 1.0]` with at most 3 decimal places. Every constructor returns `NULL` on validation failure and populates `tianyan_last_error()`:
+
+| Constructor | Return type | Description |
+|-------------|-------------|-------------|
+| `tianyan_gate_noise_bit_flip(prob)` | `TianyanGateNoiseC *` | Bit-flip channel (`bitflip`) |
+| `tianyan_gate_noise_phase_flip(prob)` | `TianyanGateNoiseC *` | Phase-flip channel (`phaseflip`) |
+| `tianyan_gate_noise_phase_bit_flip(prob)` | `TianyanGateNoiseC *` | Phase-bit-flip channel (`phasebitflip`) |
+| `tianyan_gate_noise_depolarizing(prob, num_qubits)` | `TianyanGateNoiseC *` | Depolarizing channel (Qiskit convention; `num_qubits` is `1` or `2`) |
+| `tianyan_gate_noise_pauli(num_qubits, ops, probs, n_ops)` | `TianyanGateNoiseC *` | Custom Pauli channel with parallel `ops`/`probs` arrays summing to `1.0` |
+| `tianyan_gate_noise_damping(amplitude_prob, phase_prob, dissipation_state)` | `TianyanGateNoiseC *` | Combined amplitude + phase damping channel |
+| `tianyan_readout_noise_single_qubit(p_0_given_1, p_1_given_0)` | `TianyanReadoutNoiseC *` | Single-qubit confusion matrix `[[1 - p_1_given_0, p_1_given_0], [p_0_given_1, 1 - p_0_given_1]]` |
+| `tianyan_readout_noise_from_matrix(matrix, dim)` | `TianyanReadoutNoiseC *` | Row-major flat `double[dim * dim]` array (`dim = 2^n >= 2`); each row must sum to `1.0` in both decimal and strict IEEE-754 |
+
+### 8.2 Noise model & rule functions
+
+`tianyan_noise_model_add_*()` **borrows** channel pointers (cloning internally), so callers can reuse channels across multiple rules and free them independently:
+
+| Function | Description |
+|----------|-------------|
+| `tianyan_noise_model_new()` / `tianyan_noise_model_free(model)` | Create / free a noise model |
+| `tianyan_noise_model_add_gate_noise(model, noise, gates, n_gates, qubits, n_qubits)` | Targeted gate noise (`add_type = 0`); gate names are lowercased and normalized to QCIS names (e.g. `SDG` → `"sd"`, `TDG` → `"td"`, `RXX`/`PAULI_RXX` → `"paulirxx"`) |
+| `tianyan_noise_model_add_all_qubit_gate_noise(model, noise, gates, n_gates)` | All-qubit gate noise (`add_type = 1`) |
+| `tianyan_noise_model_add_readout_noise(model, noise, qubits, n_qubits)` | Readout noise (`add_type = 2`); requires `n_qubits == tianyan_readout_noise_num_qubits(noise)` with `qubits[0]` as MSB |
+| `tianyan_noise_model_len(model)` / `tianyan_noise_model_is_empty(model)` | Query rule count / emptiness |
+| `tianyan_noise_model_to_json(model)` | Serialize Tianyan `{"noise": ..., "nm": ...}` JSON (caller frees via `tianyan_string_free()`) |
+
+> **Validation notes**: 2-qubit `depolarizing` / `pauli` channels cannot be attached to known non-2-qubit gates (such as single-qubit gates or 3-qubit `CCX`) or fewer than 2 qubits. The Tianyan server rejects both duplicate channel definitions and repeating the same channel under the same `add_type` (for multi-qubit readout, supply distinct per-qubit parameters or a single $2^n \times 2^n$ matrix). Batches exceeding 50 circuits automatically carry the same noise payload on every chunk.
+
+### 8.3 `TianyanSubmitOptionsC` & submission APIs
+
+`TianyanSubmitOptionsC` carries a `struct_size` field for forward ABI compatibility — **always initialize it with `tianyan_submit_options_default()`**:
+
+```c
+TianyanSubmitOptionsC opts = tianyan_submit_options_default();
+opts.calibration_mode = 2;  /* 0=Auto, 1=Enabled, 2=Disabled */
+opts.noise = model;         /* borrowed pointer; only needs to outlive the call */
+```
+
+Four submission functions accept noise models or options (each returns a `TianyanTaskC *` freed with `tianyan_task_free()`):
+
+- `tianyan_backend_run_with_noise(backend, circuits, n_circuits, shots, noise)`
+- `tianyan_backend_run_with_options(backend, circuits, n_circuits, shots, options)`
+- `tianyan_platform_submit_with_noise(platform, circuits, n_circuits, shots, device_name, noise)`
+- `tianyan_platform_submit_with_options(platform, circuits, n_circuits, shots, device_name, options)`
+
+### 8.4 Example with error checks & cleanup
+
+```c
+TianyanNoiseModelC   *model = NULL;
+TianyanGateNoiseC    *bf    = NULL;
+TianyanGateNoiseC    *dep2  = NULL;
+TianyanReadoutNoiseC *ro    = NULL;
+TianyanTaskC         *task  = NULL;
+TianyanResultList    *res   = NULL;
+char                 *json  = NULL;
+
+model = tianyan_noise_model_new();
+bf    = tianyan_gate_noise_bit_flip(0.05);
+dep2  = tianyan_gate_noise_depolarizing(0.03, 2);
+ro    = tianyan_readout_noise_single_qubit(0.02, 0.01);
+if (!model || !bf || !dep2 || !ro) { goto cleanup; }
+
+const char *single_gates[] = {"H", "X"};
+const char *two_q_gates[]  = {"cz"};
+uint32_t    qubits_01[]    = {0, 1};
+uint32_t    qubit_0[]      = {0};
+
+if (!tianyan_noise_model_add_gate_noise(model, bf, single_gates, 2, qubits_01, 2)) { goto cleanup; }
+if (!tianyan_noise_model_add_all_qubit_gate_noise(model, dep2, two_q_gates, 1))   { goto cleanup; }
+if (!tianyan_noise_model_add_readout_noise(model, ro, qubit_0, 1))                 { goto cleanup; }
+
+/* Optional: inspect the serialized Tianyan wire JSON */
+json = tianyan_noise_model_to_json(model);
+if (json) { printf("wire noise: %s\n", json); }
+
+TianyanSubmitOptionsC opts = tianyan_submit_options_default();
+opts.calibration_mode = 2; /* Disabled */
+opts.noise = model;
+
+const char *circuits[] = {"H Q0\nM Q0"};
+task = tianyan_platform_submit_with_options(
+    platform, circuits, 1, 1000, "tianyan_swn", &opts);
+if (!task) { goto cleanup; }
+
+res = tianyan_task_wait(task, 120.0, 5.0);
+if (!res) { goto cleanup; }
+
+/* ... inspect results ... */
+
+cleanup:
+    tianyan_string_free(json);
+    tianyan_result_list_free(res);
+    tianyan_task_free(task);
+    tianyan_readout_noise_free(ro);
+    tianyan_gate_noise_free(dep2);
+    tianyan_gate_noise_free(bf);
+    tianyan_noise_model_free(model);
+```
+
+### 8.5 Connecting with the `cqlib` C compiler (Native Gates → Compile → Submit)
+
+The `cqlib-tianyan` C library works standalone without linking `cqlib`. When your project also links `cqlib` (`#include <cqlib_c.h>`), you can pass the gate names from `tianyan_backend_native_gates()` directly into `cqlib`'s `compile_with_basis()` to compile logical circuits (such as a 3-bit Bernstein–Vazirani circuit) before submitting to `tianyan_swn`:
+
+```c
+/* Requires both #include <cqlib_c.h> and #include "cqlib_tianyan.h" */
+size_t n_native = 0;
+char **native_gates = tianyan_backend_native_gates(backend, &n_native);
+
+/* 1. Build a logical algorithm circuit with cqlib C API (e.g. 3-bit Bernstein–Vazirani) */
+/* CCircuit *qc = circuit_new(4); ... */
+
+/* 2. Compile to the backend's native gate set and export QCIS */
+CCompileResult *comp_res = compile_with_basis(
+    qc,
+    COMPILE_MODE_NORMAL,
+    (const char *const *)native_gates,
+    n_native,
+    NULL /* default ResourcePolicy */
+);
+CCircuit *compiled = compile_result_circuit(comp_res);
+char *qcis_str = qcis_dumps(compiled);
+
+/* 3. Submit the compiled QCIS with TianyanNoiseModelC to tianyan_swn */
+const char *circuits[] = { qcis_str };
+TianyanTaskC *task = tianyan_backend_run_with_noise(backend, circuits, 1, 2000, model);
+
+/* Free each library's allocations with its matching destructor */
+tianyan_task_free(task);
+cqlib_string_free(qcis_str);
+circuit_free(compiled);
+compile_result_free(comp_res);
+tianyan_backend_native_gates_free(native_gates, n_native);
+```
+
+> **Allocator separation**: Strings returned by `qcis_dumps()` belong to `cqlib` and must be freed with `cqlib_string_free()`. Allocations returned by `tianyan_backend_native_gates()` and `tianyan_noise_model_to_json()` belong to `cqlib-tianyan` and must be freed with `tianyan_backend_native_gates_free()` and `tianyan_string_free()`, respectively.
+
+---
+
+## 9. Error Handling
 
 The C binding uses a **thread-local error slot**. When any function fails it:
 
 1. Stores a descriptive error string in thread-local storage.
-2. Returns `NULL` (for pointer-returning functions) or a sentinel value.
+2. Returns `NULL` (for pointer-returning functions) or a sentinel value (`false` / `-1`).
 
-### 8.1 The error pattern
+### 9.1 The error pattern
 
 Always check the return value, then call `tianyan_last_error()` on failure:
 
@@ -483,7 +643,7 @@ if (!platform) {
 }
 ```
 
-### 8.2 `tianyan_error_clear`
+### 9.2 `tianyan_error_clear`
 
 Call `tianyan_error_clear()` to reset the error slot before a block of calls whose individual failures you want to distinguish:
 
@@ -499,7 +659,7 @@ if (!backend) {
 }
 ```
 
-### 8.3 Check every call
+### 9.3 Check every call
 
 Every pointer-returning function can return `NULL` on failure. A defensive wrapper pattern:
 
@@ -537,11 +697,11 @@ cleanup:
 
 ---
 
-## 9. Memory Management
+## 10. Memory Management
 
 The C API follows a consistent set of ownership rules. Understanding them prevents both leaks and double-frees.
 
-### 9.1 `const char *` — do NOT free
+### 10.1 `const char *` — do NOT free
 
 Functions that return `const char *` give you a **borrowed pointer** whose lifetime is tied to the parent object. The parent retains ownership.
 
@@ -556,21 +716,23 @@ const char *task_id = tianyan_result_task_id(results, 0);
 
 These pointers become invalid when the parent object is freed.
 
-### 9.2 `char *` — caller must free with `tianyan_string_free`
+### 10.2 `char *` — caller must free with `tianyan_string_free`
 
 Functions that return `char *` (mutable) **transfer ownership** to the caller. Always free with `tianyan_string_free`, never with the system `free()`.
 
 ```c
-char *err   = tianyan_last_error();       /* free after use */
+char *err   = tianyan_last_error();                   /* free after use */
 char *json  = tianyan_result_counts_json(results, i); /* free after use */
+char *noise = tianyan_noise_model_to_json(model);     /* free after use */
 
 tianyan_string_free(err);
 tianyan_string_free(json);
+tianyan_string_free(noise);
 ```
 
 `tianyan_string_free(NULL)` is safe — it is a no-op.
 
-### 9.3 `char **` from `tianyan_task_ids` — free with `tianyan_task_ids_free`
+### 10.3 `char **` from `tianyan_task_ids` — free with `tianyan_task_ids_free`
 
 ```c
 size_t id_len = 0;
@@ -579,7 +741,7 @@ char **ids = tianyan_task_ids(task, &id_len);
 tianyan_task_ids_free(ids, id_len);
 ```
 
-### 9.4 `TianyanBackendC **` from `tianyan_platform_list_backends` — free with `tianyan_backend_list_free`
+### 10.4 `TianyanBackendC **` from `tianyan_platform_list_backends` — free with `tianyan_backend_list_free`
 
 ```c
 size_t n = 0;
@@ -588,31 +750,40 @@ TianyanBackendC **backends = tianyan_platform_list_backends(platform, &n);
 tianyan_backend_list_free(backends, n);
 ```
 
-### 9.5 All `_free()` functions are NULL-safe
+### 10.5 All `_free()` functions are NULL-safe
 
 You may pass `NULL` to any `_free()` function without crashing:
 
 ```c
-tianyan_platform_free(NULL);   /* safe */
-tianyan_backend_free(NULL);    /* safe */
-tianyan_task_free(NULL);       /* safe */
-tianyan_result_list_free(NULL); /* safe */
-tianyan_string_free(NULL);     /* safe */
+tianyan_platform_free(NULL);      /* safe */
+tianyan_backend_free(NULL);                 /* safe */
+tianyan_backend_native_gates_free(NULL, 0); /* safe */
+tianyan_task_free(NULL);          /* safe */
+tianyan_result_list_free(NULL);   /* safe */
+tianyan_gate_noise_free(NULL);    /* safe */
+tianyan_readout_noise_free(NULL); /* safe */
+tianyan_noise_model_free(NULL);   /* safe */
+tianyan_string_free(NULL);        /* safe */
 ```
 
-### 9.6 Ownership summary
+### 10.6 Ownership summary
 
 | Function | Return type | Owned by | Free with |
 |----------|------------|----------|-----------|
 | `tianyan_platform_login` | `TianyanPlatformC *` | Caller | `tianyan_platform_free` |
 | `tianyan_platform_get_backend` | `TianyanBackendC *` | Caller | `tianyan_backend_free` |
+| `tianyan_backend_native_gates` | `char **` | Caller | `tianyan_backend_native_gates_free` |
 | `tianyan_platform_list_backends` | `TianyanBackendC **` | Caller | `tianyan_backend_list_free` |
-| `tianyan_backend_run` / `_raw` / `_with_mode` | `TianyanTaskC *` | Caller | `tianyan_task_free` |
-| `tianyan_platform_submit` | `TianyanTaskC *` | Caller | `tianyan_task_free` |
+| `tianyan_backend_run` / `_raw` / `_with_mode` / `_with_noise` / `_with_options` | `TianyanTaskC *` | Caller | `tianyan_task_free` |
+| `tianyan_platform_submit` / `_with_noise` / `_with_options` | `TianyanTaskC *` | Caller | `tianyan_task_free` |
+| `tianyan_gate_noise_*` | `TianyanGateNoiseC *` | Caller | `tianyan_gate_noise_free` |
+| `tianyan_readout_noise_*` | `TianyanReadoutNoiseC *` | Caller | `tianyan_readout_noise_free` |
+| `tianyan_noise_model_new` | `TianyanNoiseModelC *` | Caller | `tianyan_noise_model_free` |
 | `tianyan_task_wait` / `_raw` / `_status_snapshot` | `TianyanResultList *` | Caller | `tianyan_result_list_free` |
 | `tianyan_task_ids` | `char **` | Caller | `tianyan_task_ids_free` |
 | `tianyan_last_error` | `char *` | Caller | `tianyan_string_free` |
 | `tianyan_result_counts_json` | `char *` | Caller | `tianyan_string_free` |
+| `tianyan_noise_model_to_json` | `char *` | Caller | `tianyan_string_free` |
 | `tianyan_backend_name` | `const char *` | Backend | — (do not free) |
 | `tianyan_backend_display_name` | `const char *` | Backend | — (do not free) |
 | `tianyan_result_task_id` | `const char *` | ResultList | — (do not free) |

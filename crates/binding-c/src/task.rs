@@ -39,10 +39,24 @@ use std::ffi::CString;
 use std::os::raw::c_char;
 use std::time::Duration;
 
-use crate::error::{clear_last_error, set_last_error, str_to_cstring};
+use crate::error::{
+    clear_last_error, free_boxed_raw_slice, set_last_error, str_to_cstring, str_to_cstring_checked,
+    vec_into_boxed_raw,
+};
 
 /// Opaque wrapper around [`TaskHandle`] for C callers.
-pub struct TianyanTaskC(pub(crate) TaskHandle);
+pub struct TianyanTaskC {
+    pub(crate) inner: TaskHandle,
+    /// Pre-built NUL-terminated device name returned by `tianyan_task_device_name()`.
+    device_name: CString,
+}
+
+impl TianyanTaskC {
+    pub(crate) fn try_new(inner: TaskHandle) -> Result<Self, String> {
+        let device_name = str_to_cstring_checked(&inner.device_name, "task device_name")?;
+        Ok(Self { inner, device_name })
+    }
+}
 
 /// A list of [`ExecutionResult`] returned by `tianyan_task_wait()` / `tianyan_task_status_snapshot()`.
 ///
@@ -56,12 +70,13 @@ pub struct TianyanResultList {
 }
 
 impl TianyanResultList {
-    fn new(results: Vec<ExecutionResult>) -> Self {
+    fn try_new(results: Vec<ExecutionResult>) -> Result<Self, String> {
         let task_ids = results
             .iter()
-            .map(|r| CString::new(r.task_id()).unwrap_or_default())
-            .collect();
-        Self { results, task_ids }
+            .enumerate()
+            .map(|(i, r)| str_to_cstring_checked(r.task_id(), &format!("results[{i}].task_id")))
+            .collect::<Result<Vec<CString>, String>>()?;
+        Ok(Self { results, task_ids })
     }
 }
 
@@ -76,8 +91,9 @@ pub extern "C" fn tianyan_task_device_name(task: *const TianyanTaskC) -> *const 
     if task.is_null() {
         return std::ptr::null();
     }
+    // SAFETY: created by this crate; `device_name` is a cached NUL-terminated CString.
     let t = unsafe { &*task };
-    t.0.device_name.as_ptr() as *const c_char
+    t.device_name.as_ptr()
 }
 
 /// Return the number of measurement shots requested per circuit.
@@ -87,7 +103,7 @@ pub extern "C" fn tianyan_task_shots(task: *const TianyanTaskC) -> usize {
         return 0;
     }
     let t = unsafe { &*task };
-    t.0.shots
+    t.inner.shots
 }
 
 /// Return the number of submitted circuits (= number of query IDs).
@@ -97,7 +113,7 @@ pub extern "C" fn tianyan_task_num_circuits(task: *const TianyanTaskC) -> usize 
         return 0;
     }
     let t = unsafe { &*task };
-    t.0.task_ids.len()
+    t.inner.task_ids.len()
 }
 
 /// Return a heap-allocated array of null-terminated query-ID strings.
@@ -121,27 +137,35 @@ pub extern "C" fn tianyan_task_ids(
         return std::ptr::null_mut();
     }
     let t = unsafe { &*task };
-    let mut ptrs: Vec<*mut c_char> = t.0.task_ids.iter().map(|id| str_to_cstring(id)).collect();
-    unsafe { *out_len = ptrs.len() };
-    let raw = ptrs.as_mut_ptr();
-    std::mem::forget(ptrs);
-    raw
+    let cstrings: Result<Vec<CString>, String> = t
+        .inner
+        .task_ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| str_to_cstring_checked(id, &format!("task_ids[{i}]")))
+        .collect();
+    let cstrings = match cstrings {
+        Ok(v) => v,
+        Err(e) => {
+            set_last_error(e);
+            return std::ptr::null_mut();
+        }
+    };
+    let ptrs: Vec<*mut c_char> = cstrings.into_iter().map(CString::into_raw).collect();
+    // SAFETY: `out_len` was validated non-null above.
+    unsafe { vec_into_boxed_raw(ptrs, out_len) }
 }
 
 /// Free the array returned by `tianyan_task_ids()`.
 #[unsafe(no_mangle)]
 pub extern "C" fn tianyan_task_ids_free(ids: *mut *mut c_char, len: usize) {
-    if ids.is_null() || len == 0 {
-        return;
-    }
+    // SAFETY: `ids` was allocated via `vec_into_boxed_raw` with length `len`.
     unsafe {
-        for i in 0..len {
-            let s = *ids.add(i);
+        free_boxed_raw_slice(ids, len, |s| {
             if !s.is_null() {
-                drop(std::ffi::CString::from_raw(s));
+                drop(CString::from_raw(s));
             }
-        }
-        drop(Vec::from_raw_parts(ids, len, len));
+        });
     }
 }
 
@@ -181,8 +205,14 @@ pub extern "C" fn tianyan_task_wait(
     let t = unsafe { &*task };
     let timeout = Duration::from_secs_f64(timeout_secs);
     let interval = Duration::from_secs_f64(poll_interval_secs);
-    match t.0.wait(timeout, interval) {
-        Ok(results) => Box::into_raw(Box::new(TianyanResultList::new(results))),
+    match t.inner.wait(timeout, interval) {
+        Ok(results) => match TianyanResultList::try_new(results) {
+            Ok(list) => Box::into_raw(Box::new(list)),
+            Err(e) => {
+                set_last_error(e);
+                std::ptr::null_mut()
+            }
+        },
         Err(e) => {
             set_last_error(e);
             std::ptr::null_mut()
@@ -206,8 +236,14 @@ pub extern "C" fn tianyan_task_wait_raw(
     let t = unsafe { &*task };
     let timeout = Duration::from_secs_f64(timeout_secs);
     let interval = Duration::from_secs_f64(poll_interval_secs);
-    match t.0.wait_raw(timeout, interval) {
-        Ok(results) => Box::into_raw(Box::new(TianyanResultList::new(results))),
+    match t.inner.wait_raw(timeout, interval) {
+        Ok(results) => match TianyanResultList::try_new(results) {
+            Ok(list) => Box::into_raw(Box::new(list)),
+            Err(e) => {
+                set_last_error(e);
+                std::ptr::null_mut()
+            }
+        },
         Err(e) => {
             set_last_error(e);
             std::ptr::null_mut()
@@ -232,8 +268,14 @@ pub extern "C" fn tianyan_task_status_snapshot(
         return std::ptr::null_mut();
     }
     let t = unsafe { &*task };
-    match t.0.status() {
-        Ok(results) => Box::into_raw(Box::new(TianyanResultList::new(results))),
+    match t.inner.status() {
+        Ok(results) => match TianyanResultList::try_new(results) {
+            Ok(list) => Box::into_raw(Box::new(list)),
+            Err(e) => {
+                set_last_error(e);
+                std::ptr::null_mut()
+            }
+        },
         Err(e) => {
             set_last_error(e);
             std::ptr::null_mut()

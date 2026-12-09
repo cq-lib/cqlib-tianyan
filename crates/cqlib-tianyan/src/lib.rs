@@ -57,6 +57,7 @@ pub mod config;
 pub mod device;
 pub mod device_config;
 pub mod error;
+pub mod noise;
 pub mod platform;
 pub mod task;
 
@@ -64,8 +65,12 @@ pub mod task;
 pub use config::TianyanConfig;
 pub use device::{CircuitInput, DeviceStatus, DeviceToll, DeviceType, TianyanBackend};
 pub use error::TianyanError;
+pub use noise::{
+    GateNoise, IntoGateName, NOISY_SIMULATOR_CODE, NoiseEntry, ReadoutNoise, TianyanNoiseModel,
+    supports_noise_model,
+};
 pub use platform::TianyanPlatform;
-pub use task::{CalibrationMode, TaskHandle};
+pub use task::{CalibrationMode, SubmitOptions, TaskHandle};
 
 #[cfg(test)]
 mod capability_test;
