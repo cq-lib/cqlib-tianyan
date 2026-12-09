@@ -127,7 +127,7 @@ for b in backends:
 backend = platform.get_backend("tianyan-287")
 print(f"已选择: {backend.name} ({backend.status})")
 
-# 查询平台目录中该后端支持的原生门集（超导真机与 tianyan_swn 等仿真机均支持）
+# 从平台查询该后端支持的原生门集（超导真机与 tianyan_swn 等仿真机均支持）
 native_gates = backend.native_gates()
 print("原生门集:", [g.name for g in native_gates])
 ```
@@ -366,18 +366,18 @@ assert mode == CalibrationMode("disabled")  # True
 | `GateNoise.phase_bit_flip(prob)` | `"phasebitflip"` | 相位比特翻转通道（Pauli-Y 错误概率 `prob`） |
 | `GateNoise.depolarizing(prob, num_qubits=1)` | `"depolarizing"` | 去极化通道（Qiskit 约定：`prob = 1.0` 为最大混合态），`num_qubits` 为 `1` 或 `2` |
 | `GateNoise.pauli(ops, num_qubits=1)` | `"pauli"` | 自定义 Pauli 通道，`ops` 为 `[(算符串, 概率)]`（如 `[("x", 0.1), ("i", 0.9)]`），算符长度为 `num_qubits`（`1` 或 `2`），仅允许 `i/x/y/z` 且不重复，概率和必须为 `1.0` |
-| `GateNoise.damping(amplitude_prob, phase_prob, dissipation_state=0.0)` | `"damping"` | 广义振幅 + 相位阻尼通道：`amplitude_prob` 为振幅阻尼概率、`phase_prob` 为相位阻尼概率、`dissipation_state` 为激发态布居（默认 `0.0`，向 `\|0⟩` 弛豫） |
+| `GateNoise.damping(amplitude_prob, phase_prob, dissipation_state=0.0)` | `"damping"` | 广义振幅 + 相位阻尼通道：`amplitude_prob` 为振幅阻尼概率、`phase_prob` 为相位阻尼概率、`dissipation_state` 为稳态下处于激发态的概率（默认 `0.0`，表示向 `\|0⟩` 弛豫） |
 
 ### 9.2 读取噪声（`ReadoutNoise`）
 
-`ReadoutNoise` 使用 2ⁿ × 2ⁿ 的行主序混淆矩阵描述测量错误，元素 `matrix[i][j] = P(测量态 j | 真实态 i)`；多比特规则中 `qubits[0]` 为最高位（MSB）：
+`ReadoutNoise` 使用 2ⁿ × 2ⁿ 的混淆矩阵描述测量错误，元素 `matrix[i][j] = P(测量态 j | 真实态 i)`；多比特规则中 `qubits[0]` 为最高位（MSB）：
 
 | 工厂方法 | 说明 |
 |----------|------|
 | `ReadoutNoise.single_qubit(p_0_given_1, p_1_given_0)` | 单比特快捷构造（`p_0_given_1 = P(0\|1)`，`p_1_given_0 = P(1\|0)`），生成 `[[1 - p_1_given_0, p_1_given_0], [p_0_given_1, 1 - p_0_given_1]]` |
 | `ReadoutNoise.from_matrix(matrix)` / `ReadoutNoise(matrix)` | 任意 `n` 比特混淆矩阵（`dim = 2^n`，`n >= 1`），要求方阵、元素在 `[0.0, 1.0]` 且最多 3 位小数、每行和为 `1.0` |
 
-> **严格行求和说明**：天衍服务端按严格 IEEE-754 浮点判等检查读取矩阵每行之和。客户端在 `from_matrix()` 时会同步校验千分位整数和等于 `1000` 及左折叠 `float` 和严格等于 `1.0`，提前拒绝类似 `[0.7, 0.1, 0.1, 0.1]`（浮点累加为 `0.9999999999999999`）的输入。
+> **严格行求和说明**：天衍服务端按严格 IEEE-754 浮点判等检查读取矩阵每行之和。客户端在 `from_matrix()` 时会同步校验千分位整数和等于 `1000`，以及按从左到右累加的浮点之和严格等于 `1.0`，提前拒绝类似 `[0.7, 0.1, 0.1, 0.1]`（浮点累加为 `0.9999999999999999`）的输入。
 
 ### 9.3 组装规则与调试（`TianyanNoiseModel`）
 
@@ -385,14 +385,14 @@ assert mode == CalibrationMode("disabled")  # True
 
 | 方法 | 说明 |
 |------|------|
-| `model.add_gate_noise(noise, gates, qubits)` | 指定比特门噪声（`add_type = 0`）；`gates` 自动转小写并归一 QCIS 别名（如 `SDG` → `"sd"`、`TDG` → `"td"`、`RXX`/`PAULI_RXX` → `"paulirxx"`） |
+| `model.add_gate_noise(noise, gates, qubits)` | 指定比特门噪声（`add_type = 0`）；`gates` 自动转小写并统一转换 QCIS 别名（如 `SDG` → `"sd"`、`TDG` → `"td"`、`RXX`/`PAULI_RXX` → `"paulirxx"`） |
 | `model.add_all_qubit_gate_noise(noise, gates)` | 全部比特上的指定门噪声（`add_type = 1`） |
 | `model.add_readout_noise(noise, qubits)` | 读取混淆矩阵噪声（`add_type = 2`），要求 `len(qubits) == noise.num_qubits` |
-| `model.to_dict()` / `model.to_json()` | 导出天衍线协议 `{"noise": ..., "nm": ...}` 字典或 JSON 字符串（自动对相同通道去重） |
+| `model.to_dict()` / `model.to_json()` | 导出提交给天衍平台的 `{"noise": ..., "nm": ...}` 字典或 JSON 字符串（自动对相同通道去重） |
 
 ### 9.4 常见校验与异常规则
 
-- **构造与添加阶段**：概率越界、超过 3 位小数、负比特索引、矩阵行和非 1、2-qubit 通道绑定已知非 2-qubit 门（如单比特门或三比特 `CCX`）或少于 2 个比特、以及同一通道重复添加到相同规则类型（`add_type`）均会抛出 `ValueError`（天衍服务端不允许重复通道定义，也不允许同一 `noise_id` 重复相同 `add_type`；为多比特分别添加单比特读取噪声时需提供各自独立的误差参数，或使用 $2^n \times 2^n$ 联合读取矩阵）。
+- **构造与添加阶段**：概率越界、超过 3 位小数、负比特索引、矩阵行和非 1、双比特通道绑定到已知非双比特门（如单比特门或三比特 `CCX`）或少于 2 个比特、以及同一通道重复添加到相同规则类型（`add_type`）均会抛出 `ValueError`（天衍服务端不允许重复通道定义，也不允许同一 `noise_id` 重复相同 `add_type`；为多比特分别添加单比特读取噪声时需提供各自独立的误差参数，或改用 2ⁿ × 2ⁿ 联合读取矩阵）。
 - **提交阶段**：向 `tianyan_swn` 提交未带 `noise` 或传入空模型、向非 `tianyan_swn` 后端传入 `noise`、或在 `tianyan_swn` 上显式指定 `calibration_mode="enabled"`，均会在发送 HTTP 请求前本地报错。
 - **批量提交与线程安全**：超过 50 条线路拆批提交时，每批自动携带相同的 `noise` / `nm`；提交网络请求期间会释放 GIL。
 
@@ -474,7 +474,7 @@ except TianyanError as e:
 | 登录失败或 Token 无效 | 认证相关错误 |
 | 网络或 HTTP 错误 | 连接超时等 |
 | 找不到指定后端 | 设备不存在 |
-| 噪声参数或规则不合法 | `ValueError`（概率越界、超过 3 位小数、行和非 1、元数不匹配等） |
+| 噪声参数或规则不合法 | `ValueError`（概率越界、超过 3 位小数、行和非 1、比特数不匹配等） |
 | 提交参数错误 | 空线路列表、`shots=0`、`tianyan_swn` 缺少噪声模型等 |
 | 超时 | `wait()` 在 timeout 内未收到全部结果 |
 
