@@ -283,7 +283,7 @@ tianyan_backend_free(backend);
 
 `tianyan_backend_num_qubits()` 仅支持超导设备，其他类型返回失败并设置错误；首次调用可能会下载并解析设备配置。它返回物理总比特数，包含禁用比特；可用拓扑比特数请通过设备配置拓扑理解。
 
-若要查询后端在平台目录中声明的**原生门集**（超导真机与 `tianyan_swn` 等仿真机均支持），调用 `tianyan_backend_native_gates()`：
+若要从平台查询该后端支持的**原生门集**（超导真机与 `tianyan_swn` 等仿真机均支持），调用 `tianyan_backend_native_gates()`：
 
 ```c
 size_t n_native = 0;
@@ -583,7 +583,7 @@ tianyan_task_free(task_raw);
 | `tianyan_gate_noise_pauli(num_qubits, ops, probs, n_ops)` | `TianyanGateNoiseC *` | 自定义 Pauli 通道，`ops`/`probs` 为等长数组，概率和为 `1.0` |
 | `tianyan_gate_noise_damping(amplitude_prob, phase_prob, dissipation_state)` | `TianyanGateNoiseC *` | 广义振幅 + 相位阻尼通道 |
 | `tianyan_readout_noise_single_qubit(p_0_given_1, p_1_given_0)` | `TianyanReadoutNoiseC *` | 单比特读取混淆矩阵 `[[1 - p_1_given_0, p_1_given_0], [p_0_given_1, 1 - p_0_given_1]]` |
-| `tianyan_readout_noise_from_matrix(matrix, dim)` | `TianyanReadoutNoiseC *` | 行主序平铺数组 `double[dim * dim]`（`dim = 2^n >= 2`），每行和需同时满足十进制与严格 IEEE-754 `== 1.0` |
+| `tianyan_readout_noise_from_matrix(matrix, dim)` | `TianyanReadoutNoiseC *` | 按行展开的一维数组 `double[dim * dim]`（`dim = 2^n >= 2`），每行和需同时满足十进制与严格 IEEE-754 `== 1.0` |
 
 ### 8.2 噪声模型与规则 API
 
@@ -592,13 +592,13 @@ tianyan_task_free(task_raw);
 | 函数 | 说明 |
 |------|------|
 | `tianyan_noise_model_new()` / `tianyan_noise_model_free(model)` | 创建与释放空噪声模型 |
-| `tianyan_noise_model_add_gate_noise(model, noise, gates, n_gates, qubits, n_qubits)` | 指定门 + 指定比特门噪声（`add_type = 0`）；门名自动转小写并归一 QCIS 别名（如 `SDG` → `"sd"`、`TDG` → `"td"`、`RXX`/`PAULI_RXX` → `"paulirxx"`） |
+| `tianyan_noise_model_add_gate_noise(model, noise, gates, n_gates, qubits, n_qubits)` | 指定门 + 指定比特门噪声（`add_type = 0`）；门名自动转小写并统一转换 QCIS 别名（如 `SDG` → `"sd"`、`TDG` → `"td"`、`RXX`/`PAULI_RXX` → `"paulirxx"`） |
 | `tianyan_noise_model_add_all_qubit_gate_noise(model, noise, gates, n_gates)` | 全部比特上的指定门噪声（`add_type = 1`） |
 | `tianyan_noise_model_add_readout_noise(model, noise, qubits, n_qubits)` | 读取混淆矩阵噪声（`add_type = 2`），要求 `n_qubits == tianyan_readout_noise_num_qubits(noise)`，`qubits[0]` 为 MSB |
 | `tianyan_noise_model_len(model)` / `tianyan_noise_model_is_empty(model)` | 查询已添加的规则数量与是否为空 |
-| `tianyan_noise_model_to_json(model)` | 导出天衍 `{"noise": ..., "nm": ...}` JSON 字符串（调用方须用 `tianyan_string_free()` 释放） |
+| `tianyan_noise_model_to_json(model)` | 导出提交给天衍平台的 `{"noise": ..., "nm": ...}` JSON 字符串（调用方须用 `tianyan_string_free()` 释放） |
 
-> **约束提醒**：2-qubit `depolarizing` / `pauli` 通道不能绑定到已知非 2-qubit 门（如单比特门或三比特 `CCX`）或少于 2 个比特；天衍服务端既不允许重复通道定义，也不允许同一通道重复添加到相同 `add_type`（多比特独立读取噪声请为各比特提供独立误差参数，或改用 $2^n \times 2^n$ 联合读取矩阵）；单批超过 50 条线路拆批提交时会自动为每批携带相同的噪声载荷。
+> **约束提醒**：双比特 `depolarizing` / `pauli` 通道不能绑定到已知非双比特门（如单比特门或三比特 `CCX`）或少于 2 个比特；天衍服务端既不允许重复通道定义，也不允许同一通道重复添加到相同 `add_type`（多比特独立读取噪声请为各比特提供独立误差参数，或改用 2ⁿ × 2ⁿ 联合读取矩阵）；单批超过 50 条线路拆批提交时会自动为每批携带相同的噪声配置。
 
 ### 8.3 `TianyanSubmitOptionsC` 与提交接口
 
@@ -645,7 +645,7 @@ if (!tianyan_noise_model_add_readout_noise(model, ro, qubit_0, 1))              
 
 /* 可选：打印序列化后的天衍噪声 JSON */
 json = tianyan_noise_model_to_json(model);
-if (json) { printf("wire noise: %s\n", json); }
+if (json) { printf("noise json: %s\n", json); }
 
 TianyanSubmitOptionsC opts = tianyan_submit_options_default();
 opts.calibration_mode = 2; /* Disabled */

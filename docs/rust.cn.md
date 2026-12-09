@@ -117,7 +117,7 @@ for b in &backends {
 let backend = platform.get_backend("tianyan-287")?;
 println!("已选择: {} ({:?})", backend.name, backend.status);
 
-// 查询平台目录中该后端支持的原生门集（超导真机与 tianyan_swn 等仿真机均支持）
+// 从平台查询该后端支持的原生门集（超导真机与 tianyan_swn 等仿真机均支持）
 let native_gates = backend.native_gates()?;
 println!("原生门集: {:?}", native_gates);
 ```
@@ -389,11 +389,11 @@ let results = task.wait(timeout, interval)?; // 原始计数
 | `GateNoise::phase_bit_flip(prob)` | `phasebitflip` | 相位比特翻转通道（施加 Pauli-Y 的概率 `prob`） |
 | `GateNoise::depolarizing(prob, num_qubits)` | `depolarizing` | 去极化通道（Qiskit 约定：`prob = 1.0` 为最大混合态），`num_qubits` 为 `1` 或 `2` |
 | `GateNoise::pauli(num_qubits, ops)` | `pauli` | 自定义 Pauli 通道，`num_qubits` 为 `1` 或 `2`，`ops` 为 `[(算符串, 概率)]`（如 `[("x", 0.1), ("i", 0.9)]`），算符长度为 `num_qubits`，仅允许 `i/x/y/z` 且不重复，概率和必须为 `1.0` |
-| `GateNoise::damping(amplitude_prob, phase_prob, dissipation_state)` | `damping` | 广义振幅 + 相位阻尼通道：`amplitude_prob` 为振幅阻尼概率、`phase_prob` 为相位阻尼概率、`dissipation_state` 为激发态布居（默认低温弛豫向 `\|0⟩` 时传 `0.0`） |
+| `GateNoise::damping(amplitude_prob, phase_prob, dissipation_state)` | `damping` | 广义振幅 + 相位阻尼通道：`amplitude_prob` 为振幅阻尼概率、`phase_prob` 为相位阻尼概率、`dissipation_state` 为稳态下处于激发态的概率（默认低温弛豫向 `\|0⟩` 时传 `0.0`） |
 
 ### 9.2 读取噪声（`ReadoutNoise`）
 
-`ReadoutNoise` 使用 2ⁿ × 2ⁿ 的行主序混淆矩阵描述测量错误，矩阵元素 `matrix[i][j] = P(测量态 j | 真实态 i)`；多比特规则中 `qubits[0]` 对应比特串最高位（MSB）：
+`ReadoutNoise` 使用 2ⁿ × 2ⁿ 的混淆矩阵描述测量错误，矩阵元素 `matrix[i][j] = P(测量态 j | 真实态 i)`；多比特规则中 `qubits[0]` 对应比特串最高位（MSB）：
 
 | 构造方式 | 说明 |
 |----------|------|
@@ -413,10 +413,10 @@ let results = task.wait(timeout, interval)?; // 原始计数
 | `add_all_qubit_gate_noise(noise, gates)` | 全局门噪声（`add_type = 1`） | 将门噪声作用于全部量子比特上的指定门 |
 | `add_readout_noise(noise, qubits)` | 读取噪声（`add_type = 2`） | 将 `n` 比特读取矩阵绑定到 `qubits`（要求 `qubits.len() == noise.num_qubits()`） |
 
-- **门名输入（`IntoGateName`）**：同时接受 `&str`、`String` 与 `cqlib_core::circuit::StandardGate`。客户端会自动转为小写并统一 QCIS 别名（如 `SDG` → `"sd"`、`TDG` → `"td"`、`RXX`/`PAULI_RXX` → `"paulirxx"`），并拒绝 QCIS 不支持的 `StandardGate::I` 与 `StandardGate::GPhase`。
-- **双比特通道元数检查**：2-qubit `Depolarizing` / `Pauli` 通道不能绑定到已知非 2-qubit 门（如单比特门 `"h"`、`"x"` 或三比特门 `CCX`），也不能绑定到少于 2 个 qubit 的规则。
-- **规则唯一性约束**：天衍服务端既不允许 `noise` 中出现重复通道定义，也不允许同一个 `noise_id` 重复相同 `add_type`。同一通道可跨不同 `add_type`（如 `add_type = 0` 与 `add_type = 1`）自动复用，但在同一 `add_type` 下重复添加相同通道会在本地直接报错（多比特独立读取噪声应使用各比特各自的误差参数，或改用 $2^n \times 2^n$ 联合读取矩阵）。
-- **调试线协议载荷**：调用 `model.to_wire_json()?` 可在提交前查看生成的天衍 `noise` / `nm` JSON 载荷。
+- **门名输入（`IntoGateName`）**：同时接受 `&str`、`String` 与 `cqlib_core::circuit::StandardGate`。客户端会自动转为小写并统一转换 QCIS 别名（如 `SDG` → `"sd"`、`TDG` → `"td"`、`RXX`/`PAULI_RXX` → `"paulirxx"`），并拒绝 QCIS 不支持的 `StandardGate::I` 与 `StandardGate::GPhase`。
+- **双比特门噪声的适用范围**：双比特 `Depolarizing` / `Pauli` 通道不能绑定到已知非双比特门（如单比特门 `"h"`、`"x"` 或三比特门 `CCX`），也不能绑定到少于 2 个比特的规则。
+- **规则唯一性约束**：天衍服务端既不允许 `noise` 中出现重复通道定义，也不允许同一个 `noise_id` 重复相同 `add_type`。同一通道可跨不同 `add_type`（如 `add_type = 0` 与 `add_type = 1`）自动复用，但在同一 `add_type` 下重复添加相同通道会在本地直接报错（多比特独立读取噪声应使用各比特各自的误差参数，或改用 2ⁿ × 2ⁿ 联合读取矩阵）。
+- **调试提交载荷（JSON）**：调用 `model.to_wire_json()?` 可在提交前查看请求中的 `noise` 和 `nm` 字段。
 
 ### 9.4 提交约束与 `SubmitOptions`
 
